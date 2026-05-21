@@ -50,8 +50,9 @@
 #define PIN_BUFFER_SIZE   4096   /* GPIO snapshots per buffer */
 #define USB_TX_BUFFER_SIZE 8192  /* USB CDC TX FIFO bytes */
 
-/* DMA ping-pong: 2 buffers per channel */
-#define ADC_BUFFER_COUNT  2
+/* DMA ring buffers */
+#define ADC_BUFFER_COUNT  4
+#define PIN_BUFFER_COUNT  8
 
 /* ---------- PIO Configuration ---------- */
 /* PIO0: primary digital sampling */
@@ -68,6 +69,8 @@
 #define MSG_TRIGGER       0x03  /* Trigger event */
 #define MSG_PIN_BATCH     0x04  /* Timestamped GPIO snapshot batch */
 #define MSG_ADC_BATCH     0x05  /* Timestamped ADC sample batch */
+#define MSG_PIN_EDGE_BATCH 0x06 /* Timestamped GPIO edge batch */
+#define MSG_PIN_PACKED_BATCH 0x07 /* Timestamped bit-packed GPIO snapshot batch */
 #define MSG_STATUS        0x20  /* Status response */
 #define MSG_ERROR         0xFF  /* Error */
 
@@ -80,9 +83,23 @@
 
 /* Configuration item identifiers for CMD_CONFIG */
 #define CFG_HAT_PIN_DIVIDER     0x01  /* [id][float32 divider] */
+#define CFG_HAT_PIN_MASK        0x02  /* [id][uint32 pin mask LE] */
+#define CFG_HAT_STREAM_MODE     0x03  /* [id][uint8 stream mode] */
+/* [id][enable][pin][edge][reserved][pre_us][post_us][timeout_ms] */
+#define CFG_HAT_DIGITAL_TRIGGER 0x04
+#define CFG_HAT_PIN_RATE        0x05  /* [id][uint32 snapshot_rate_hz LE] */
 #define CFG_OSC_ADC_DIVIDER     0x10  /* [id][uint16 divider LE] */
 #define CFG_OSC_DIGITAL_ENABLE  0x11  /* [id][enable][reserved] */
 #define CFG_OSC_PIN_DIVIDER     0x12  /* [id][float32 divider] */
+#define CFG_OSC_PIN_MASK        0x13  /* [id][uint32 pin mask LE] */
+#define CFG_OSC_STREAM_MODE     0x14  /* [id][uint8 stream mode] */
+#define CFG_OSC_PIN_RATE        0x15  /* [id][uint32 snapshot_rate_hz LE] */
+#define CFG_OSC_ADC_RATE        0x16  /* [id][uint32 aggregate_sample_rate_hz LE] */
+
+/* Digital stream mode values */
+#define DIGITAL_STREAM_RAW      0x00
+#define DIGITAL_STREAM_EDGE     0x01
+#define DIGITAL_STREAM_PACKED   0x02
 
 /* Protocol limits */
 #define PROTO_MAX_PAYLOAD 8192
@@ -91,6 +108,9 @@
 #define PROTO_CRC_SIZE    1
 #define PROTO_ADC_BATCH_OVERHEAD 20
 #define PROTO_PIN_BATCH_OVERHEAD 24
+#define PROTO_PIN_EDGE_BATCH_OVERHEAD 24
+#define PROTO_PIN_PACKED_BATCH_OVERHEAD 24
+#define USB_STREAM_CHUNK_TARGET_PS 1000000000ull
 
 /* ---------- CRC-8 MAXIM ---------- */
 #define CRC8_POLY         0x31
@@ -101,6 +121,9 @@
 #define TRIGGER_RISING    1
 #define TRIGGER_FALLING   2
 #define TRIGGER_BOTH      3
+
+#define HAT_TRIGGER_MAX_PRE_SAMPLES    PIN_BUFFER_SIZE
+#define HAT_TRIGGER_MAX_POST_SAMPLES   (PIN_BUFFER_SIZE * 8u)
 
 /* ---------- Status Codes ---------- */
 #define STATUS_OK         0x00

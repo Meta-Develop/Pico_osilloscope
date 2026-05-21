@@ -33,18 +33,21 @@ static uint32_t pin_mask_config;
 static bool running = false;
 static float clock_divider = 1.0f;
 
-/* Ping-pong DMA buffers */
-static uint32_t __attribute__((aligned(PIN_BUFFER_SIZE * 4)))
-    buffer_a[PIN_BUFFER_SIZE];
-static uint32_t __attribute__((aligned(PIN_BUFFER_SIZE * 4)))
-    buffer_b[PIN_BUFFER_SIZE];
-static uint32_t *dma_target_buffer = buffer_a;
+/* DMA ring buffers */
+static uint32_t __attribute__((aligned(PIN_BUFFER_SIZE * sizeof(uint32_t))))
+    pin_buffers[PIN_BUFFER_COUNT][PIN_BUFFER_SIZE];
+static uint32_t *dma_target_buffer = pin_buffers[0];
+static volatile uint32_t dma_target_index = 0;
 static uint64_t dma_target_start_ps = 0;
-static volatile uint32_t *read_buffer = buffer_a;
-static volatile uint64_t read_start_ps = 0;
-static volatile uint32_t read_count = 0;
-static volatile bool buffer_ready = false;
+static volatile uint32_t read_index = 0;
+static volatile uint32_t queued_count = 0;
+static volatile uint64_t buffer_start_ps[PIN_BUFFER_COUNT];
+static volatile uint32_t *partial_buffer = pin_buffers[0];
+static volatile uint64_t partial_start_ps = 0;
+static volatile uint32_t partial_count = 0;
 static volatile uint32_t overrun_count = 0;
+
+#define PIN_MONITOR_MAX_CLOCK_DIVIDER 65535.0f
 
 uint64_t pin_monitor_sample_interval_ps(void) {
     uint32_t system_clock_hz = clock_get_hz(clk_sys);
@@ -88,6 +91,28 @@ static void pin_monitor_configure_sm(void) {
     pio_sm_init(pio, sm, program_offset, &c);
 }
 
+static void pin_monitor_capture_partial_buffer(void) {
+    uint32_t remaining;
+    uint32_t written;
+
+    if (dma_chan < 0) {
+        partial_count = 0;
+        return;
+    }
+
+    remaining = dma_hw->ch[dma_chan].transfer_count;
+    written = (remaining <= PIN_BUFFER_SIZE) ? (PIN_BUFFER_SIZE - remaining) : 0;
+    dma_channel_abort(dma_chan);
+
+    while (!pio_sm_is_rx_fifo_empty(pio, sm) && written < PIN_BUFFER_SIZE) {
+        dma_target_buffer[written++] = pio->rxf[sm];
+    }
+
+    partial_buffer = dma_target_buffer;
+    partial_start_ps = dma_target_start_ps;
+    partial_count = written;
+}
+
 /* DMA completion interrupt handler */
 static void dma_irq_handler(void) {
     if (dma_chan >= 0 && (dma_hw->ints0 & (1u << dma_chan))) {
@@ -95,16 +120,17 @@ static void dma_irq_handler(void) {
 
         dma_hw->ints0 = (1u << dma_chan);
 
-        if (buffer_ready) {
+        if (queued_count >= (PIN_BUFFER_COUNT - 1u)) {
+            read_index = (read_index + 1u) % PIN_BUFFER_COUNT;
+            queued_count--;
             overrun_count++;
         }
 
-        read_buffer = dma_target_buffer;
-        read_start_ps = batch_start_ps;
-        read_count = PIN_BUFFER_SIZE;
-        buffer_ready = true;
+        buffer_start_ps[dma_target_index] = batch_start_ps;
+        queued_count++;
 
-        dma_target_buffer = (dma_target_buffer == buffer_a) ? buffer_b : buffer_a;
+        dma_target_index = (dma_target_index + 1u) % PIN_BUFFER_COUNT;
+        dma_target_buffer = pin_buffers[dma_target_index];
         dma_target_start_ps = batch_start_ps +
             ((uint64_t)PIN_BUFFER_SIZE * pin_monitor_sample_interval_ps());
         dma_channel_transfer_to_buffer_now(dma_chan, dma_target_buffer, PIN_BUFFER_SIZE);
@@ -131,7 +157,7 @@ void pin_monitor_init(uint32_t pin_mask) {
         dma_channel_configure(
             dma_chan,
             &dc,
-            buffer_a,
+            pin_buffers[0],
             &pio->rxf[sm],
             PIN_BUFFER_SIZE,
             false
@@ -149,12 +175,14 @@ void pin_monitor_init(uint32_t pin_mask) {
 void pin_monitor_start(void) {
     if (!initialized || running) return;
 
-    buffer_ready = false;
-    read_count = 0;
-    read_buffer = buffer_a;
-    read_start_ps = 0;
-    dma_target_buffer = buffer_a;
+    queued_count = 0;
+    read_index = 0;
+    dma_target_index = 0;
+    dma_target_buffer = pin_buffers[0];
     dma_target_start_ps = 0;
+    partial_buffer = pin_buffers[0];
+    partial_start_ps = 0;
+    partial_count = 0;
     overrun_count = 0;
 
     pio_sm_clear_fifos(pio, sm);
@@ -172,7 +200,7 @@ void pin_monitor_stop(void) {
     if (!running) return;
 
     pio_sm_set_enabled(pio, sm, false);
-    dma_channel_abort(dma_chan);
+    pin_monitor_capture_partial_buffer();
     pio_sm_clear_fifos(pio, sm);
     running = false;
 }
@@ -182,7 +210,7 @@ uint32_t pin_monitor_read_once(void) {
 }
 
 uint32_t pin_monitor_available(void) {
-    return buffer_ready ? read_count : 0;
+    return queued_count * PIN_BUFFER_SIZE;
 }
 
 uint32_t pin_monitor_take_overrun_count(void) {
@@ -193,6 +221,46 @@ uint32_t pin_monitor_take_overrun_count(void) {
     restore_interrupts(irq_state);
 
     return count;
+}
+
+uint32_t pin_monitor_read_partial(uint32_t *buffer,
+                                  uint32_t count,
+                                  uint64_t *start_time_ps,
+                                  uint64_t *sample_interval_ps) {
+    uint32_t available;
+    uint32_t to_read;
+    const uint32_t *source;
+    uint64_t batch_start_ps;
+    uint32_t irq_state;
+
+    irq_state = save_and_disable_interrupts();
+
+    if (partial_count == 0) {
+        restore_interrupts(irq_state);
+        return 0;
+    }
+
+    available = partial_count;
+    to_read = (count < available) ? count : available;
+    source = (const uint32_t *)partial_buffer;
+    batch_start_ps = partial_start_ps;
+
+    partial_count = 0;
+    restore_interrupts(irq_state);
+
+    for (uint32_t index = 0; index < to_read; index++) {
+        buffer[index] = source[index] & pin_mask_config;
+    }
+
+    if (start_time_ps != NULL) {
+        *start_time_ps = batch_start_ps;
+    }
+
+    if (sample_interval_ps != NULL) {
+        *sample_interval_ps = pin_monitor_sample_interval_ps();
+    }
+
+    return to_read;
 }
 
 uint32_t pin_monitor_read(uint32_t *buffer,
@@ -207,18 +275,18 @@ uint32_t pin_monitor_read(uint32_t *buffer,
 
     irq_state = save_and_disable_interrupts();
 
-    if (!buffer_ready || read_count == 0) {
+    if (queued_count == 0) {
         restore_interrupts(irq_state);
         return 0;
     }
 
-    available = read_count;
+    available = PIN_BUFFER_SIZE;
     to_read = (count < available) ? count : available;
-    source = (const uint32_t *)read_buffer;
-    batch_start_ps = read_start_ps;
+    source = (const uint32_t *)pin_buffers[read_index];
+    batch_start_ps = buffer_start_ps[read_index];
 
-    buffer_ready = false;
-    read_count = 0;
+    read_index = (read_index + 1u) % PIN_BUFFER_COUNT;
+    queued_count--;
     restore_interrupts(irq_state);
 
     for (uint32_t i = 0; i < to_read; i++) {
@@ -240,9 +308,26 @@ bool pin_monitor_is_running(void) {
     return running;
 }
 
+bool pin_monitor_set_mask(uint32_t pin_mask) {
+    if (pin_mask == 0) {
+        return false;
+    }
+
+    pin_mask_config = pin_mask;
+    pin_monitor_configure_inputs(pin_mask_config);
+    return true;
+}
+
+uint32_t pin_monitor_get_mask(void) {
+    return pin_mask_config;
+}
+
 void pin_monitor_set_divider(float divider) {
     if (divider < 1.0f) {
         divider = 1.0f;
+    }
+    if (divider > PIN_MONITOR_MAX_CLOCK_DIVIDER) {
+        divider = PIN_MONITOR_MAX_CLOCK_DIVIDER;
     }
 
     clock_divider = divider;
@@ -250,4 +335,21 @@ void pin_monitor_set_divider(float divider) {
     if (initialized) {
         pio_sm_set_clkdiv(pio, sm, clock_divider);
     }
+}
+
+void pin_monitor_set_sample_rate(uint32_t sample_rate_hz) {
+    uint32_t system_clock_hz = clock_get_hz(clk_sys);
+    double divider;
+
+    if (sample_rate_hz == 0) {
+        return;
+    }
+
+    if (system_clock_hz == 0) {
+        system_clock_hz = SYSTEM_CLOCK_HZ;
+    }
+
+    divider = (double)system_clock_hz /
+              ((double)PIO_SAMPLE_LOOP_CYCLES * (double)sample_rate_hz);
+    pin_monitor_set_divider((float)divider);
 }

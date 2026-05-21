@@ -5,6 +5,7 @@ add_executable(pico_oscilloscope
     clock_manager.c
     status_led.c
     usb_comm.c
+    digital_stream.c
     pin_monitor.c
     adc_sampler.c
     hat_mode.c

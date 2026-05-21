@@ -73,6 +73,43 @@ static uint8_t frame_crc(uint8_t type, uint16_t length, const uint8_t *payload) 
     return crc;
 }
 
+static uint8_t count_selected_pins(uint32_t pin_mask) {
+    uint8_t count = 0;
+
+    for (uint8_t pin = 0; pin < 32; pin++) {
+        if (pin_mask & (1u << pin)) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static uint16_t stream_chunk_limit_samples(uint64_t sample_interval_ps,
+                                           uint16_t max_batch_samples) {
+    uint64_t time_limited_samples;
+
+    if (max_batch_samples == 0) {
+        return 0;
+    }
+
+    if (sample_interval_ps == 0) {
+        return max_batch_samples;
+    }
+
+    time_limited_samples =
+        (USB_STREAM_CHUNK_TARGET_PS + sample_interval_ps - 1u) / sample_interval_ps;
+    if (time_limited_samples == 0) {
+        time_limited_samples = 1;
+    }
+
+    if (time_limited_samples > max_batch_samples) {
+        return max_batch_samples;
+    }
+
+    return (uint16_t)time_limited_samples;
+}
+
 static bool usb_comm_write_all(const uint8_t *data, uint32_t length) {
     if (length == 0) {
         return true;
@@ -126,6 +163,81 @@ static uint16_t build_pin_batch_payload(uint64_t start_time_ps,
     write_u16_le(&tx_buf[22], 0);
 
     memcpy(&tx_buf[PROTO_PIN_BATCH_OVERHEAD], snapshots, sample_bytes);
+    return payload_length;
+}
+
+static uint16_t build_pin_edge_batch_payload(uint64_t start_time_ps,
+                                             uint64_t sample_interval_ps,
+                                             uint32_t pin_mask,
+                                             const uint32_t *sample_offsets,
+                                             const uint32_t *snapshots,
+                                             uint16_t sample_count,
+                                             uint16_t raw_sample_count) {
+    uint32_t sample_bytes = (uint32_t)sample_count * 8u;
+    uint16_t payload_length = (uint16_t)(PROTO_PIN_EDGE_BATCH_OVERHEAD + sample_bytes);
+    uint32_t base_sample_offset = sample_offsets[0];
+
+    if (payload_length > PROTO_MAX_PAYLOAD) {
+        return 0;
+    }
+
+    write_u64_le(&tx_buf[0], start_time_ps);
+    write_u64_le(&tx_buf[8], sample_interval_ps);
+    write_u16_le(&tx_buf[16], sample_count);
+    write_u32_le(&tx_buf[18], pin_mask);
+    write_u16_le(&tx_buf[22], raw_sample_count);
+
+    for (uint16_t index = 0; index < sample_count; index++) {
+        uint32_t offset = PROTO_PIN_EDGE_BATCH_OVERHEAD + ((uint32_t)index * 8u);
+
+        write_u32_le(&tx_buf[offset], sample_offsets[index] - base_sample_offset);
+        write_u32_le(&tx_buf[offset + 4u], snapshots[index]);
+    }
+
+    return payload_length;
+}
+
+static uint16_t build_pin_packed_batch_payload(uint64_t start_time_ps,
+                                               uint64_t sample_interval_ps,
+                                               uint32_t pin_mask,
+                                               const uint32_t *snapshots,
+                                               uint16_t sample_count) {
+    uint8_t pin_count = count_selected_pins(pin_mask);
+    uint32_t total_bits = (uint32_t)sample_count * pin_count;
+    uint32_t packed_bytes = (total_bits + 7u) / 8u;
+    uint16_t payload_length = (uint16_t)(PROTO_PIN_PACKED_BATCH_OVERHEAD + packed_bytes);
+
+    if (pin_count == 0 || payload_length > PROTO_MAX_PAYLOAD) {
+        return 0;
+    }
+
+    write_u64_le(&tx_buf[0], start_time_ps);
+    write_u64_le(&tx_buf[8], sample_interval_ps);
+    write_u16_le(&tx_buf[16], sample_count);
+    write_u32_le(&tx_buf[18], pin_mask);
+    tx_buf[22] = pin_count;
+    tx_buf[23] = 0;
+
+    memset(&tx_buf[PROTO_PIN_PACKED_BATCH_OVERHEAD], 0, packed_bytes);
+
+    for (uint16_t sample_index = 0; sample_index < sample_count; sample_index++) {
+        uint8_t pin_index = 0;
+
+        for (uint8_t pin = 0; pin < 32; pin++) {
+            if ((pin_mask & (1u << pin)) == 0) {
+                continue;
+            }
+
+            if (snapshots[sample_index] & (1u << pin)) {
+                uint32_t bit_index = ((uint32_t)sample_index * pin_count) + pin_index;
+                tx_buf[PROTO_PIN_PACKED_BATCH_OVERHEAD + (bit_index / 8u)] |=
+                    (uint8_t)(1u << (bit_index % 8u));
+            }
+
+            pin_index++;
+        }
+    }
+
     return payload_length;
 }
 
@@ -209,8 +321,10 @@ bool usb_comm_send_adc_batches(uint64_t start_time_ps,
                                uint8_t channel_count,
                                const uint16_t *samples,
                                uint32_t sample_count) {
-    const uint16_t max_batch_samples =
+    const uint16_t max_payload_samples =
         (PROTO_MAX_PAYLOAD - PROTO_ADC_BATCH_OVERHEAD) / sizeof(uint16_t);
+    const uint16_t max_batch_samples =
+        stream_chunk_limit_samples(sample_interval_ps, max_payload_samples);
     uint32_t offset = 0;
     bool success = true;
 
@@ -263,13 +377,65 @@ bool usb_comm_send_pin_batch(uint64_t start_time_ps,
     return usb_comm_send_frame(MSG_PIN_BATCH, tx_buf, payload_length);
 }
 
+bool usb_comm_send_pin_edge_batch(uint64_t start_time_ps,
+                                  uint64_t sample_interval_ps,
+                                  uint32_t pin_mask,
+                                  const uint32_t *sample_offsets,
+                                  const uint32_t *snapshots,
+                                  uint16_t sample_count,
+                                  uint16_t raw_sample_count) {
+    uint16_t payload_length;
+
+    if (sample_count == 0 || sample_offsets == NULL || snapshots == NULL) {
+        return false;
+    }
+
+    payload_length = build_pin_edge_batch_payload(start_time_ps,
+                                                  sample_interval_ps,
+                                                  pin_mask,
+                                                  sample_offsets,
+                                                  snapshots,
+                                                  sample_count,
+                                                  raw_sample_count);
+    if (payload_length == 0) {
+        return false;
+    }
+
+    return usb_comm_send_frame(MSG_PIN_EDGE_BATCH, tx_buf, payload_length);
+}
+
+bool usb_comm_send_pin_packed_batch(uint64_t start_time_ps,
+                                    uint64_t sample_interval_ps,
+                                    uint32_t pin_mask,
+                                    const uint32_t *snapshots,
+                                    uint16_t sample_count) {
+    uint16_t payload_length;
+
+    if (sample_count == 0 || snapshots == NULL) {
+        return false;
+    }
+
+    payload_length = build_pin_packed_batch_payload(start_time_ps,
+                                                    sample_interval_ps,
+                                                    pin_mask,
+                                                    snapshots,
+                                                    sample_count);
+    if (payload_length == 0) {
+        return false;
+    }
+
+    return usb_comm_send_frame(MSG_PIN_PACKED_BATCH, tx_buf, payload_length);
+}
+
 bool usb_comm_send_pin_batches(uint64_t start_time_ps,
                                uint64_t sample_interval_ps,
                                uint32_t pin_mask,
                                const uint32_t *snapshots,
                                uint32_t sample_count) {
-    const uint16_t max_batch_samples =
+    const uint16_t max_payload_samples =
         (PROTO_MAX_PAYLOAD - PROTO_PIN_BATCH_OVERHEAD) / sizeof(uint32_t);
+    const uint16_t max_batch_samples =
+        stream_chunk_limit_samples(sample_interval_ps, max_payload_samples);
     uint32_t offset = 0;
     bool success = true;
 
@@ -293,6 +459,100 @@ bool usb_comm_send_pin_batches(uint64_t start_time_ps,
                                           chunk_count) && success;
 
         start_time_ps += (uint64_t)chunk_count * sample_interval_ps;
+        offset += chunk_count;
+    }
+
+    return success;
+}
+
+bool usb_comm_send_pin_packed_batches(uint64_t start_time_ps,
+                                      uint64_t sample_interval_ps,
+                                      uint32_t pin_mask,
+                                      const uint32_t *snapshots,
+                                      uint32_t sample_count) {
+    uint8_t pin_count = count_selected_pins(pin_mask);
+    uint32_t max_payload_samples;
+    uint16_t max_batch_samples;
+    uint32_t offset = 0;
+    bool success = true;
+
+    if (sample_count == 0) {
+        return true;
+    }
+
+    if (snapshots == NULL || pin_count == 0) {
+        return false;
+    }
+
+    max_payload_samples = ((PROTO_MAX_PAYLOAD - PROTO_PIN_PACKED_BATCH_OVERHEAD) * 8u) /
+                          pin_count;
+    if (max_payload_samples > UINT16_MAX) {
+        max_payload_samples = UINT16_MAX;
+    }
+    max_batch_samples = stream_chunk_limit_samples(sample_interval_ps,
+                                                   (uint16_t)max_payload_samples);
+    if (max_batch_samples == 0) {
+        return false;
+    }
+
+    while (offset < sample_count) {
+        uint16_t chunk_count = (uint16_t)((sample_count - offset > max_batch_samples)
+            ? max_batch_samples
+            : (sample_count - offset));
+
+        success = usb_comm_send_pin_packed_batch(start_time_ps,
+                                                 sample_interval_ps,
+                                                 pin_mask,
+                                                 &snapshots[offset],
+                                                 chunk_count) && success;
+
+        start_time_ps += (uint64_t)chunk_count * sample_interval_ps;
+        offset += chunk_count;
+    }
+
+    return success;
+}
+
+bool usb_comm_send_pin_edge_batches(uint64_t start_time_ps,
+                                    uint64_t sample_interval_ps,
+                                    uint32_t pin_mask,
+                                    const uint32_t *sample_offsets,
+                                    const uint32_t *snapshots,
+                                    uint32_t sample_count,
+                                    uint32_t raw_sample_count) {
+    const uint16_t max_batch_samples =
+        (PROTO_MAX_PAYLOAD - PROTO_PIN_EDGE_BATCH_OVERHEAD) / 8u;
+    uint32_t offset = 0;
+    bool success = true;
+
+    if (sample_count == 0) {
+        return true;
+    }
+
+    if (sample_offsets == NULL || snapshots == NULL || max_batch_samples == 0) {
+        return false;
+    }
+
+    while (offset < sample_count) {
+        uint16_t chunk_count = (uint16_t)((sample_count - offset > max_batch_samples)
+            ? max_batch_samples
+            : (sample_count - offset));
+        uint32_t base_sample_offset = sample_offsets[offset];
+        uint32_t next_sample_offset = (offset + chunk_count < sample_count)
+            ? sample_offsets[offset + chunk_count]
+            : raw_sample_count;
+        uint16_t chunk_raw_sample_count = (uint16_t)(next_sample_offset - base_sample_offset);
+
+        success = usb_comm_send_pin_edge_batch(
+            start_time_ps + ((uint64_t)base_sample_offset * sample_interval_ps),
+            sample_interval_ps,
+            pin_mask,
+            &sample_offsets[offset],
+            &snapshots[offset],
+            chunk_count,
+            chunk_raw_sample_count
+        ) && success;
+
         offset += chunk_count;
     }
 

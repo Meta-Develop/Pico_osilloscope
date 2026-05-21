@@ -82,6 +82,46 @@ bool usb_comm_send_pin_batch(uint64_t start_time_ps,
                              uint16_t sample_count);
 
 /**
+ * Send a timestamped GPIO edge batch.
+ *
+ * Each entry contains a raw sample offset from start_time_ps and the GPIO snapshot
+ * observed at that raw sample index.
+ *
+ * @param start_time_ps      Stream-relative timestamp of the first encoded edge sample
+ * @param sample_interval_ps Interval between raw GPIO snapshots
+ * @param pin_mask           Mask of valid GPIO bits in each snapshot
+ * @param sample_offsets     Raw sample offsets for each edge entry
+ * @param snapshots          GPIO snapshots captured at each edge entry
+ * @param sample_count       Number of edge entries in this batch
+ * @return true on success
+ */
+bool usb_comm_send_pin_edge_batch(uint64_t start_time_ps,
+                                  uint64_t sample_interval_ps,
+                                  uint32_t pin_mask,
+                                  const uint32_t *sample_offsets,
+                                  const uint32_t *snapshots,
+                                  uint16_t sample_count,
+                                  uint16_t raw_sample_count);
+
+/**
+ * Send a timestamped bit-packed GPIO snapshot batch.
+ *
+ * GPIO bits are packed for the selected pins in ascending GPIO order.
+ *
+ * @param start_time_ps      Stream-relative timestamp of the first snapshot
+ * @param sample_interval_ps Interval between GPIO snapshots
+ * @param pin_mask           Mask of GPIO bits included in the packed stream
+ * @param snapshots          GPIO snapshots
+ * @param sample_count       Number of snapshots in this batch
+ * @return true on success
+ */
+bool usb_comm_send_pin_packed_batch(uint64_t start_time_ps,
+                                    uint64_t sample_interval_ps,
+                                    uint32_t pin_mask,
+                                    const uint32_t *snapshots,
+                                    uint16_t sample_count);
+
+/**
  * Send one or more timestamped GPIO snapshot batches.
  * Splits the snapshot stream into multiple protocol frames when needed.
  *
@@ -97,6 +137,43 @@ bool usb_comm_send_pin_batches(uint64_t start_time_ps,
                                uint32_t pin_mask,
                                const uint32_t *snapshots,
                                uint32_t sample_count);
+
+/**
+ * Send one or more timestamped bit-packed GPIO snapshot batches.
+ * Splits the stream into multiple protocol frames when needed.
+ *
+ * @param start_time_ps      Stream-relative timestamp of the first snapshot
+ * @param sample_interval_ps Interval between GPIO snapshots
+ * @param pin_mask           Mask of GPIO bits included in the packed stream
+ * @param snapshots          GPIO snapshots
+ * @param sample_count       Number of snapshots to send
+ * @return true if all frames were sent successfully
+ */
+bool usb_comm_send_pin_packed_batches(uint64_t start_time_ps,
+                                      uint64_t sample_interval_ps,
+                                      uint32_t pin_mask,
+                                      const uint32_t *snapshots,
+                                      uint32_t sample_count);
+
+/**
+ * Send one or more timestamped GPIO edge batches.
+ * Splits the edge stream into multiple protocol frames when needed.
+ *
+ * @param start_time_ps      Stream-relative timestamp of the first raw sample in the source buffer
+ * @param sample_interval_ps Interval between raw GPIO snapshots
+ * @param pin_mask           Mask of valid GPIO bits in each snapshot
+ * @param sample_offsets     Raw sample offsets for each edge entry
+ * @param snapshots          GPIO snapshots captured at each edge entry
+ * @param sample_count       Number of edge entries to send
+ * @return true if all frames were sent successfully
+ */
+bool usb_comm_send_pin_edge_batches(uint64_t start_time_ps,
+                                    uint64_t sample_interval_ps,
+                                    uint32_t pin_mask,
+                                    const uint32_t *sample_offsets,
+                                    const uint32_t *snapshots,
+                                    uint32_t sample_count,
+                                    uint32_t raw_sample_count);
 
 /**
  * Send a status response.

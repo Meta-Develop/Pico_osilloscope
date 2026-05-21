@@ -52,12 +52,34 @@ uint32_t adc_sampler_read(uint16_t *buffer,
 						  uint64_t *sample_interval_ps);
 
 /**
+ * Read the partially filled DMA buffer captured at stop time.
+ *
+ * @param buffer Output buffer for 16-bit samples
+ * @param count  Maximum number of samples to read
+ * @param start_time_ps Output timestamp of the first returned sample
+ * @param sample_interval_ps Output interval between samples
+ * @return Actual number of samples read
+ */
+uint32_t adc_sampler_read_partial(uint16_t *buffer,
+						  uint32_t count,
+						  uint64_t *start_time_ps,
+						  uint64_t *sample_interval_ps);
+
+/**
  * Set the ADC sample rate divider.
- * Effective rate = 48MHz / (96 * (1 + divider)).
+ * Effective aggregate rate = 48MHz / max(96, 1 + divider).
  *
  * @param divider Clock divider value (0 = fastest)
  */
 void adc_sampler_set_divider(uint16_t divider);
+
+/**
+ * Set the aggregate ADC sample rate directly.
+ * The rate is for interleaved samples across active channels.
+ *
+ * @param sample_rate_hz Requested aggregate ADC samples per second
+ */
+void adc_sampler_set_sample_rate(uint32_t sample_rate_hz);
 
 /**
  * Get the number of active ADC channels.
