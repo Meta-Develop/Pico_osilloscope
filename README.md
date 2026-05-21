@@ -14,7 +14,8 @@ Simple oscilloscope and logic analyzer built on Raspberry Pi Pico 2 (RP2350).
 
 Digital snapshots currently require 2 PIO cycles per sample, so a 360 MHz `clk_sys` build yields a
 180 MHz theoretical GPIO sample clock. Sustained streaming is still limited by USB CDC throughput, so
-use `--pin-divider` to reduce digital sample rate for long captures.
+use `--pin-rate`, `--pin-divider`, packed streaming, or edge streaming to reduce digital throughput
+for long captures.
 
 ## Hardware
 
@@ -106,6 +107,10 @@ python pc_app/src/main.py -p COM3 capture --mode hat --duration 5 --output hat_d
 python pc_app/src/main.py -p COM3 capture --mode hat --duration 5 \
     --pin-divider 128 --output hat_data.csv
 
+# Hat mode: request a sustained GPIO snapshot rate directly
+python pc_app/src/main.py -p COM3 capture --mode hat --duration 5 \
+    --pin-rate 250k --digital-stream packed --output hat_data.csv
+
 # Oscilloscope mode: capture with rising edge trigger
 python pc_app/src/main.py -p COM3 capture --mode oscilloscope --duration 10 \
     --output scope_data.csv --trigger rising --channel 0 --level 2048
@@ -113,6 +118,14 @@ python pc_app/src/main.py -p COM3 capture --mode oscilloscope --duration 10 \
 # Oscilloscope mode: analog only
 python pc_app/src/main.py -p COM3 capture --mode oscilloscope --digital off \
     --duration 5 --output scope_analog_only.csv
+
+# Oscilloscope mode: set aggregate ADC rate and digital GPIO rate
+python pc_app/src/main.py -p COM3 capture --mode oscilloscope \
+    --adc-rate 200k --pin-rate 100k --digital-stream packed --output scope_data.csv
+
+# Higher analog-only rates are available when digital capture is disabled
+python pc_app/src/main.py -p COM3 capture --mode oscilloscope --digital off \
+    --adc-rate 400k --output scope_analog_fast.csv
 
 # Output to stdout (pipe-friendly)
 python pc_app/src/main.py -p COM3 capture --mode hat --duration 2
@@ -133,9 +146,12 @@ python pc_app/src/main.py -p COM3 monitor --mode oscilloscope --format json
 # Oscilloscope mode with digital capture disabled
 python pc_app/src/main.py -p COM3 monitor --mode oscilloscope --digital off
 
-# Oscilloscope mode with slower digital capture for mixed analog/digital streaming
-python pc_app/src/main.py -p COM3 monitor --mode oscilloscope --digital on --pin-divider 64
+# Oscilloscope mode with explicit mixed analog/digital rates
+python pc_app/src/main.py -p COM3 monitor --mode oscilloscope --digital on \
+    --adc-rate 200k --pin-rate 100k
 ```
+
+Capture and monitor configure oscilloscope ADC to 200 kS/s aggregate by default. When digital capture is also enabled, the CLI chooses a packed digital rate that shares a conservative sustained USB budget; use `--adc-rate` and `--pin-rate` to override this.
 
 ### Device Configuration
 
@@ -274,6 +290,7 @@ Oscilloscope and hat monitoring now also emit batch-oriented JSON records for hi
 
 ```json
 {"type": "pin_batch", "start_time_ps": 0, "sample_interval_ps": 13333, "sample_count": 2042, "pin_mask": 4194303, "snapshots": [123, 456]}
+{"type": "pin_packed_batch", "start_time_ps": 0, "sample_interval_ps": 4000000, "sample_count": 250, "pin_mask": 4194303, "pin_count": 22, "snapshots": [123, 456]}
 {"type": "adc_batch", "start_time_ps": 0, "sample_interval_ps": 2000000, "sample_count": 4086, "channel_count": 4, "samples": [2048, 1024]}
 ```
 
@@ -292,6 +309,8 @@ Binary frames over USB CDC serial:
 | TRIGGER | 0x03 | Pico → PC | Trigger event |
 | PIN_BATCH | 0x04 | Pico → PC | Timestamped GPIO snapshot batches |
 | ADC_BATCH | 0x05 | Pico → PC | Timestamped ADC sample batches |
+| PIN_EDGE_BATCH | 0x06 | Pico → PC | Timestamped GPIO edge batches |
+| PIN_PACKED_BATCH | 0x07 | Pico → PC | Timestamped bit-packed GPIO snapshot batches |
 | CMD_START | 0x11 | PC → Pico | Start sampling |
 | CMD_STOP | 0x12 | PC → Pico | Stop sampling |
 | CMD_MODE | 0x13 | PC → Pico | Switch mode |
