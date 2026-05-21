@@ -14,13 +14,23 @@ Usage:
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 import re
 import signal
 import sys
 import time
 from datetime import datetime
-from protocol_analyzer import decode_dshot, decode_i2c, decode_spi, decode_uart, load_capture_csv
+from protocol_analyzer import (
+    DigitalCapture,
+    decode_dshot,
+    decode_i2c,
+    decode_spi,
+    decode_uart,
+    format_active_pin_summary,
+    load_capture_csv,
+    summarize_active_pins,
+)
 from serial_reader import (
     SerialReader,
     MODE_HAT,
@@ -29,10 +39,20 @@ from serial_reader import (
     MSG_ADC_DATA,
     MSG_TRIGGER,
     MSG_PIN_BATCH,
+    MSG_PIN_EDGE_BATCH,
+    MSG_PIN_PACKED_BATCH,
     MSG_ADC_BATCH,
     MSG_STATUS,
     MSG_ERROR,
+    STATUS_OK,
     STATUS_OVERFLOW,
+    DIGITAL_STREAM_RAW,
+    DIGITAL_STREAM_EDGE,
+    DIGITAL_STREAM_PACKED,
+    TRIGGER_NONE,
+    TRIGGER_RISING,
+    TRIGGER_FALLING,
+    TRIGGER_BOTH,
 )
 
 # GPIO pin names for display
@@ -40,8 +60,41 @@ HAT_PIN_COUNT = 30
 ADC_CHANNELS = 4
 ADC_GPIO_START = 26
 TIME_SCALE_PS = 1_000_000_000_000
+OSC_DIGITAL_PIN_MASK = (1 << 23) - 1
+HAT_DIGITAL_PIN_MASK = OSC_DIGITAL_PIN_MASK | 0x3C000000
 DIGITAL_EXPORT_FULL = "full"
 DIGITAL_EXPORT_EDGE = "edge"
+DIGITAL_CAPTURE_HEURISTIC_RAW_BYTES_PER_SAMPLE = 4
+DIGITAL_CAPTURE_HEURISTIC_WARNING_RAW_BYTES = 4 * 1024 * 1024
+DIGITAL_CAPTURE_HEURISTIC_WARNING_SAMPLES = 250_000
+DIGITAL_CAPTURE_SHORT_SPAN_WARNING_RATIO = 0.75
+DIGITAL_CAPTURE_SHORT_SPAN_WARNING_MIN_PS = 5_000_000_000
+DIGITAL_STREAM_BUDGET_BYTES_PER_SECOND = 800_000.0
+DIGITAL_STREAM_MAX_AUTO_RATE_HZ = 3_000_000
+DIGITAL_STREAM_EDGE_AUTO_RATE_HZ = 3_000_000
+ADC_STREAM_BYTES_PER_SAMPLE = 2.0
+OSC_DEFAULT_ADC_SAMPLE_RATE_HZ = 200_000
+OSC_STREAM_AUTO_BUDGET_BYTES_PER_SECOND = 700_000.0
+OSC_STREAM_WARNING_BUDGET_BYTES_PER_SECOND = 900_000.0
+OSC_DIGITAL_STREAM_MAX_AUTO_RATE_HZ = 100_000
+OSC_DIGITAL_STREAM_MIN_AUTO_RATE_HZ = 10_000
+DIGITAL_STREAM_CHOICES = {
+    "raw": DIGITAL_STREAM_RAW,
+    "edge": DIGITAL_STREAM_EDGE,
+    "packed": DIGITAL_STREAM_PACKED,
+}
+DIGITAL_TRIGGER_EDGE_CHOICES = {
+    "rising": TRIGGER_RISING,
+    "falling": TRIGGER_FALLING,
+    "both": TRIGGER_BOTH,
+}
+DEFAULT_HAT_TRIGGER_EDGE = "rising"
+DEFAULT_HAT_PRE_TRIGGER_US = 0
+DEFAULT_HAT_POST_TRIGGER_US = 1000
+DEFAULT_HAT_TRIGGER_TIMEOUT_MS = 1000
+HAT_TRIGGER_BASE_SAMPLE_RATE_HZ = 180_000_000.0
+HAT_TRIGGER_MAX_PRE_SAMPLES = 4096
+HAT_TRIGGER_MAX_POST_SAMPLES = 4096 * 8
 
 # Interrupt flag for clean shutdown
 running = True
@@ -145,6 +198,577 @@ def capture_entries_span_ps(entries: list[dict]) -> int:
     return max(0, entry_timestamp_ps(entries[-1]) - entry_timestamp_ps(entries[0]))
 
 
+def format_byte_count(byte_count: int) -> str:
+    """Format a byte count using a readable binary unit."""
+    size = float(byte_count)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if abs(size) < 1024.0 or unit == "GiB":
+            if unit == "B":
+                return f"{int(size)}{unit}"
+            return f"{size:.1f}{unit}"
+        size /= 1024.0
+    return f"{int(byte_count)}B"
+
+
+def parse_sample_rate(value: str) -> int:
+    """Parse a positive sample rate with optional k or m suffix."""
+    text = value.strip().lower()
+    multiplier = 1.0
+
+    if text.endswith("ksps"):
+        text = text[:-4]
+        multiplier = 1_000.0
+    elif text.endswith("msps"):
+        text = text[:-4]
+        multiplier = 1_000_000.0
+    elif text.endswith("khz"):
+        text = text[:-3]
+        multiplier = 1_000.0
+    elif text.endswith("mhz"):
+        text = text[:-3]
+        multiplier = 1_000_000.0
+    elif text.endswith("k"):
+        text = text[:-1]
+        multiplier = 1_000.0
+    elif text.endswith("m"):
+        text = text[:-1]
+        multiplier = 1_000_000.0
+
+    try:
+        rate = int(round(float(text) * multiplier))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid sample rate: {value}") from exc
+
+    if rate <= 0:
+        raise argparse.ArgumentTypeError("sample rate must be greater than zero")
+    return rate
+
+
+def format_sample_rate(sample_rate_hz: int) -> str:
+    """Format a sample rate using compact units."""
+    if sample_rate_hz >= 1_000_000:
+        return f"{sample_rate_hz / 1_000_000:.3f}MS/s"
+    if sample_rate_hz >= 1_000:
+        return f"{sample_rate_hz / 1_000:.3f}kS/s"
+    return f"{sample_rate_hz}S/s"
+
+
+def pin_count_from_mask(pin_mask: int) -> int:
+    """Return the number of enabled GPIO bits."""
+    return pin_mask.bit_count()
+
+
+def digital_bytes_per_sample(stream_mode: int, pin_mask: int) -> float:
+    """Estimate USB payload bytes per digital sample."""
+    if stream_mode == DIGITAL_STREAM_PACKED:
+        return max(pin_count_from_mask(pin_mask) / 8.0, 1.0 / 8.0)
+    return DIGITAL_CAPTURE_HEURISTIC_RAW_BYTES_PER_SAMPLE
+
+
+def auto_digital_sample_rate(
+    stream_mode: int,
+    pin_mask: int,
+    budget_bytes_per_second: float = DIGITAL_STREAM_BUDGET_BYTES_PER_SECOND,
+    max_rate_hz: int = DIGITAL_STREAM_MAX_AUTO_RATE_HZ,
+    min_rate_hz: int = 1,
+) -> int:
+    """Choose a conservative digital sample rate for sustained USB streaming."""
+    if stream_mode == DIGITAL_STREAM_EDGE:
+        return DIGITAL_STREAM_EDGE_AUTO_RATE_HZ
+
+    bytes_per_sample = digital_bytes_per_sample(stream_mode, pin_mask)
+    sample_rate = int(max(0.0, budget_bytes_per_second) / bytes_per_sample)
+    return max(min_rate_hz, min(sample_rate, max_rate_hz))
+
+
+def default_osc_adc_sample_rate(args) -> int:
+    """Return the oscilloscope ADC rate used by capture/monitor commands."""
+    return args.adc_rate if args.adc_rate is not None else OSC_DEFAULT_ADC_SAMPLE_RATE_HZ
+
+
+def auto_osc_digital_sample_rate(stream_mode: int, pin_mask: int, adc_sample_rate_hz: int) -> int:
+    """Choose a digital rate that shares USB bandwidth with oscilloscope ADC data."""
+    if stream_mode == DIGITAL_STREAM_EDGE:
+        return DIGITAL_STREAM_EDGE_AUTO_RATE_HZ
+
+    remaining_budget = (
+        OSC_STREAM_AUTO_BUDGET_BYTES_PER_SECOND
+        - adc_sample_rate_hz * ADC_STREAM_BYTES_PER_SAMPLE
+    )
+    minimum_budget = digital_bytes_per_sample(stream_mode, pin_mask) * OSC_DIGITAL_STREAM_MIN_AUTO_RATE_HZ
+    return auto_digital_sample_rate(
+        stream_mode,
+        pin_mask,
+        budget_bytes_per_second=max(remaining_budget, minimum_budget),
+        max_rate_hz=OSC_DIGITAL_STREAM_MAX_AUTO_RATE_HZ,
+        min_rate_hz=OSC_DIGITAL_STREAM_MIN_AUTO_RATE_HZ,
+    )
+
+
+def estimate_stream_payload_rate(
+    adc_sample_rate_hz: int | None,
+    digital_sample_rate_hz: int | None,
+    stream_mode: int,
+    pin_mask: int,
+) -> float:
+    """Estimate sustained USB payload bytes per second for configured streams."""
+    estimated_rate = 0.0
+    if adc_sample_rate_hz is not None:
+        estimated_rate += adc_sample_rate_hz * ADC_STREAM_BYTES_PER_SAMPLE
+    if digital_sample_rate_hz is not None and stream_mode != DIGITAL_STREAM_EDGE:
+        estimated_rate += digital_sample_rate_hz * digital_bytes_per_sample(stream_mode, pin_mask)
+    return estimated_rate
+
+
+def maybe_warn_stream_transport_budget(
+    adc_sample_rate_hz: int | None,
+    digital_sample_rate_hz: int | None,
+    stream_mode: int,
+    pin_mask: int,
+) -> None:
+    """Warn when the requested sustained stream is likely to outrun USB CDC."""
+    estimated_payload_rate = estimate_stream_payload_rate(
+        adc_sample_rate_hz,
+        digital_sample_rate_hz,
+        stream_mode,
+        pin_mask,
+    )
+    if estimated_payload_rate <= OSC_STREAM_WARNING_BUDGET_BYTES_PER_SECOND:
+        return
+
+    print(
+        "Warning: requested stream rate may exceed sustained USB throughput: "
+        f"estimated_payload~={format_byte_count(int(estimated_payload_rate))}/s "
+        f"budget~={format_byte_count(int(OSC_STREAM_WARNING_BUDGET_BYTES_PER_SECOND))}/s",
+        file=sys.stderr,
+    )
+
+
+def resolve_capture_digital_stream_mode(args) -> int:
+    """Return the device-side digital stream mode for capture."""
+    if getattr(args, "digital_stream", None) is not None:
+        return DIGITAL_STREAM_CHOICES[args.digital_stream]
+    if args.digital_export == DIGITAL_EXPORT_EDGE:
+        return DIGITAL_STREAM_EDGE
+    return DIGITAL_STREAM_PACKED
+
+
+def ensure_rate_options_compatible(args) -> None:
+    """Reject ambiguous sample-rate options."""
+    pin_rate = getattr(args, "pin_rate", None)
+    pin_divider = getattr(args, "pin_divider", None)
+    if pin_rate is not None and pin_divider is not None:
+        raise ValueError("use either --pin-rate or --pin-divider, not both")
+
+
+def build_digital_capture_from_entries(pin_data: list[dict]) -> DigitalCapture:
+    """Build a DigitalCapture from in-memory digital samples."""
+    return DigitalCapture(
+        timestamps_ps=[entry_timestamp_ps(entry) for entry in pin_data],
+        snapshots=[entry["gpio_raw"] for entry in pin_data],
+        pin_count=HAT_PIN_COUNT,
+        sample_indexes=[pin_entry_raw_sample_index(entry) for entry in pin_data],
+    )
+
+
+def emit_active_pin_summary(capture: DigitalCapture) -> None:
+    """Print the active-pin summary to stderr."""
+    print(format_active_pin_summary(summarize_active_pins(capture)), file=sys.stderr)
+
+
+def maybe_warn_pre_capture_digital_overflow(
+    duration_s: float,
+    sample_rate_hz: int,
+    bytes_per_sample: float,
+) -> None:
+    """Warn when the requested digital capture is heuristically likely to overflow."""
+    if duration_s <= 0 or sample_rate_hz <= 0 or bytes_per_sample <= 0:
+        return
+
+    estimated_samples = max(0, int(round(duration_s * sample_rate_hz)))
+    estimated_raw_bytes = int(round(estimated_samples * bytes_per_sample))
+
+    if (
+        estimated_raw_bytes < DIGITAL_CAPTURE_HEURISTIC_WARNING_RAW_BYTES
+        and estimated_samples < DIGITAL_CAPTURE_HEURISTIC_WARNING_SAMPLES
+    ):
+        return
+
+    print(
+        "Warning: heuristic digital overflow risk: "
+        f"requested={duration_s:.3f}s sample_rate={format_sample_rate(sample_rate_hz)} "
+        f"estimated_samples~={estimated_samples:,} "
+        f"estimated_raw~={format_byte_count(estimated_raw_bytes)} "
+        "(heuristic only; actual coverage depends on device buffering and transport)",
+        file=sys.stderr,
+    )
+
+
+def allowed_digital_pin_mask(mode: int) -> int:
+    """Return the valid digital pin mask for the selected mode."""
+    return HAT_DIGITAL_PIN_MASK if mode == MODE_HAT else OSC_DIGITAL_PIN_MASK
+
+
+def parse_pin_selection(
+    pins_spec: str | None,
+    pin_mask_text: str | None,
+    allowed_mask: int,
+) -> int | None:
+    """Parse either a comma-separated GPIO list or a raw bitmask."""
+    if pins_spec and pin_mask_text:
+        raise ValueError("use either --pins or --pin-mask, not both")
+
+    if pin_mask_text:
+        try:
+            pin_mask = int(pin_mask_text, 0)
+        except ValueError as exc:
+            raise ValueError(f"invalid --pin-mask value: {pin_mask_text}") from exc
+    elif pins_spec:
+        pin_mask = 0
+        for token in pins_spec.split(","):
+            token = token.strip()
+            if not token:
+                continue
+
+            if "-" in token:
+                start_text, end_text = token.split("-", 1)
+                try:
+                    start_pin = int(start_text)
+                    end_pin = int(end_text)
+                except ValueError as exc:
+                    raise ValueError(f"invalid GPIO range: {token}") from exc
+                if end_pin < start_pin:
+                    raise ValueError(f"invalid GPIO range: {token}")
+                for pin in range(start_pin, end_pin + 1):
+                    if pin < 0 or pin >= HAT_PIN_COUNT:
+                        raise ValueError(f"GPIO pin out of range: {pin}")
+                    pin_mask |= 1 << pin
+            else:
+                try:
+                    pin = int(token)
+                except ValueError as exc:
+                    raise ValueError(f"invalid GPIO pin: {token}") from exc
+                if pin < 0 or pin >= HAT_PIN_COUNT:
+                    raise ValueError(f"GPIO pin out of range: {pin}")
+                pin_mask |= 1 << pin
+    else:
+        return None
+
+    if pin_mask == 0:
+        raise ValueError("digital pin selection must not be empty")
+    if pin_mask & ~allowed_mask:
+        raise ValueError(
+            f"digital pin selection 0x{pin_mask:08X} is outside the mode's valid GPIO set"
+        )
+    return pin_mask
+
+
+def configure_runtime_digital_pin_mask(reader: SerialReader, mode: int, pin_mask: int) -> bool:
+    """Send the mode-specific digital pin mask to the device."""
+    if mode == MODE_HAT:
+        return reader.configure_hat_pin_mask(pin_mask)
+    return reader.configure_osc_digital_pin_mask(pin_mask)
+
+
+def configure_runtime_digital_stream_mode(
+    reader: SerialReader,
+    mode: int,
+    stream_mode: int,
+) -> bool:
+    """Send the mode-specific digital stream mode to the device."""
+    if mode == MODE_HAT:
+        return reader.configure_hat_stream_mode(stream_mode)
+    return reader.configure_osc_digital_stream_mode(stream_mode)
+
+
+def configure_runtime_digital_rate(reader: SerialReader, mode: int, sample_rate_hz: int) -> bool:
+    """Send the mode-specific digital sample rate to the device."""
+    if mode == MODE_HAT:
+        return reader.configure_hat_rate(sample_rate_hz)
+    return reader.configure_osc_digital_rate(sample_rate_hz)
+
+
+def hat_trigger_args_used(args) -> bool:
+    """Return True when any hat-trigger CLI option was provided."""
+    return any(
+        getattr(args, name, None) is not None
+        for name in (
+            "hat_trigger_pin",
+            "hat_trigger_edge",
+            "hat_pre_trigger_us",
+            "hat_post_trigger_us",
+            "hat_trigger_timeout_ms",
+        )
+    )
+
+
+def hat_trigger_effective_pin_divider(pin_divider: float | None) -> float:
+    """Return the effective divider after applying the device's minimum clamp."""
+    if pin_divider is None:
+        return 1.0
+    return max(pin_divider, 1.0)
+
+
+def hat_trigger_effective_sample_rate_hz(args, default_sample_rate_hz: int | None = None) -> float:
+    """Return the host-side estimate of the hat trigger sample rate."""
+    pin_rate = getattr(args, "pin_rate", None)
+    if pin_rate is not None:
+        return float(pin_rate)
+    if getattr(args, "pin_divider", None) is None and default_sample_rate_hz is not None:
+        return float(default_sample_rate_hz)
+    return HAT_TRIGGER_BASE_SAMPLE_RATE_HZ / hat_trigger_effective_pin_divider(
+        getattr(args, "pin_divider", None)
+    )
+
+
+def hat_trigger_duration_us_to_samples(
+    duration_us: int,
+    args,
+    default_sample_rate_hz: int | None = None,
+) -> int:
+    """Convert a trigger window duration to the device-side sample count."""
+    if duration_us <= 0:
+        return 0
+
+    sample_rate_hz = hat_trigger_effective_sample_rate_hz(args, default_sample_rate_hz)
+    return int(math.ceil((duration_us / 1_000_000.0) * sample_rate_hz))
+
+
+def parse_hat_digital_trigger_args(
+    args,
+    mode: int,
+    selected_pin_mask: int | None = None,
+    default_sample_rate_hz: int | None = None,
+) -> tuple[int, int, int, int, int] | None:
+    """Validate hat digital trigger CLI options and return the firmware payload fields."""
+    trigger_requested = hat_trigger_args_used(args)
+    trigger_pin = getattr(args, "hat_trigger_pin", None)
+    if trigger_pin is None:
+        if trigger_requested:
+            raise ValueError("hat digital trigger options require --hat-trigger-pin")
+        return None
+
+    if mode != MODE_HAT:
+        raise ValueError("hat digital trigger requires --mode hat")
+    if trigger_pin < 0 or trigger_pin >= HAT_PIN_COUNT:
+        raise ValueError(f"hat trigger GPIO pin out of range: {trigger_pin}")
+    if (1 << trigger_pin) & ~HAT_DIGITAL_PIN_MASK:
+        raise ValueError(f"hat trigger GPIO pin is unavailable in hat mode: {trigger_pin}")
+    if selected_pin_mask is not None and (selected_pin_mask & (1 << trigger_pin)) == 0:
+        raise ValueError("hat trigger GPIO pin must be included in the selected digital pins")
+
+    edge_name = getattr(args, "hat_trigger_edge", None) or DEFAULT_HAT_TRIGGER_EDGE
+    pre_trigger_us = getattr(args, "hat_pre_trigger_us", None)
+    post_trigger_us = getattr(args, "hat_post_trigger_us", None)
+    timeout_ms = getattr(args, "hat_trigger_timeout_ms", None)
+
+    if pre_trigger_us is None:
+        pre_trigger_us = DEFAULT_HAT_PRE_TRIGGER_US
+    if post_trigger_us is None:
+        post_trigger_us = DEFAULT_HAT_POST_TRIGGER_US
+    if timeout_ms is None:
+        timeout_ms = DEFAULT_HAT_TRIGGER_TIMEOUT_MS
+
+    if pre_trigger_us < 0:
+        raise ValueError("--hat-pre-trigger-us must be zero or greater")
+    if post_trigger_us <= 0:
+        raise ValueError("--hat-post-trigger-us must be greater than zero")
+    if timeout_ms <= 0:
+        raise ValueError("--hat-trigger-timeout-ms must be greater than zero")
+
+    effective_sample_rate_hz = hat_trigger_effective_sample_rate_hz(args, default_sample_rate_hz)
+    pre_samples = hat_trigger_duration_us_to_samples(pre_trigger_us, args, default_sample_rate_hz)
+    post_samples = hat_trigger_duration_us_to_samples(post_trigger_us, args, default_sample_rate_hz)
+
+    if pre_samples > HAT_TRIGGER_MAX_PRE_SAMPLES:
+        raise ValueError(
+            f"--hat-pre-trigger-us={pre_trigger_us} exceeds the device pre-trigger buffer at "
+            f"sample_rate={format_sample_rate(int(effective_sample_rate_hz))} "
+            f"(requires {pre_samples} samples, "
+            f"max {HAT_TRIGGER_MAX_PRE_SAMPLES})"
+        )
+    if post_samples > HAT_TRIGGER_MAX_POST_SAMPLES:
+        raise ValueError(
+            f"--hat-post-trigger-us={post_trigger_us} exceeds the device post-trigger buffer at "
+            f"sample_rate={format_sample_rate(int(effective_sample_rate_hz))} "
+            f"(requires {post_samples} samples, "
+            f"max {HAT_TRIGGER_MAX_POST_SAMPLES})"
+        )
+
+    return (
+        trigger_pin,
+        DIGITAL_TRIGGER_EDGE_CHOICES[edge_name],
+        pre_trigger_us,
+        post_trigger_us,
+        timeout_ms,
+    )
+
+
+def consume_capture_frame(
+    msg_type: int,
+    payload: bytes,
+    pin_data: list[dict],
+    adc_data: list[dict],
+    counters: dict[str, int],
+    pin_stats: dict,
+    adc_stats: dict,
+    legacy_timestamp_ps: int | None = None,
+) -> bool:
+    """Decode one capture frame into the in-memory pin and ADC entry lists."""
+    if msg_type == MSG_PIN_DATA:
+        snapshots = SerialReader.decode_pin_data(payload)
+        timestamp_ps = legacy_timestamp_ps or 0
+        for snap in snapshots:
+            pin_data.append({
+                "index": counters["sample_index"],
+                "raw_sample_index": counters["pin_raw_sample_index"],
+                "timestamp": picoseconds_to_seconds(timestamp_ps),
+                "timestamp_ps": timestamp_ps,
+                "gpio_raw": snap,
+            })
+            counters["sample_index"] += 1
+            counters["pin_raw_sample_index"] += 1
+        return True
+
+    if msg_type == MSG_PIN_BATCH:
+        batch = SerialReader.decode_pin_batch(payload)
+        if batch is None:
+            return True
+
+        track_batch_gap(pin_stats, batch.start_time_ps, batch.sample_interval_ps, batch.sample_count)
+
+        for offset, snap in enumerate(batch.snapshots):
+            entry_timestamp_ps = batch.start_time_ps + offset * batch.sample_interval_ps
+            pin_data.append({
+                "index": counters["sample_index"],
+                "raw_sample_index": counters["pin_raw_sample_index"] + offset,
+                "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
+                "timestamp_ps": entry_timestamp_ps,
+                "gpio_raw": snap,
+            })
+            counters["sample_index"] += 1
+
+        counters["pin_raw_sample_index"] += batch.sample_count
+        return True
+
+    if msg_type == MSG_PIN_PACKED_BATCH:
+        batch = SerialReader.decode_pin_packed_batch(payload)
+        if batch is None:
+            return True
+
+        track_batch_gap(pin_stats, batch.start_time_ps, batch.sample_interval_ps, batch.sample_count)
+
+        for offset, snap in enumerate(batch.snapshots):
+            entry_timestamp_ps = batch.start_time_ps + offset * batch.sample_interval_ps
+            pin_data.append({
+                "index": counters["sample_index"],
+                "raw_sample_index": counters["pin_raw_sample_index"] + offset,
+                "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
+                "timestamp_ps": entry_timestamp_ps,
+                "gpio_raw": snap,
+            })
+            counters["sample_index"] += 1
+
+        counters["pin_raw_sample_index"] += batch.sample_count
+        return True
+
+    if msg_type == MSG_PIN_EDGE_BATCH:
+        batch = SerialReader.decode_pin_edge_batch(payload)
+        if batch is None:
+            return True
+
+        track_batch_gap(pin_stats, batch.start_time_ps, batch.sample_interval_ps, batch.raw_sample_count)
+
+        for sample_offset, snap in zip(batch.sample_offsets, batch.snapshots):
+            entry_timestamp_ps = batch.start_time_ps + sample_offset * batch.sample_interval_ps
+            pin_data.append({
+                "index": counters["sample_index"],
+                "raw_sample_index": counters["pin_raw_sample_index"] + sample_offset,
+                "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
+                "timestamp_ps": entry_timestamp_ps,
+                "gpio_raw": snap,
+            })
+            counters["sample_index"] += 1
+
+        counters["pin_raw_sample_index"] += batch.raw_sample_count
+        return True
+
+    if msg_type == MSG_ADC_DATA:
+        samples = SerialReader.decode_adc_data(payload)
+        timestamp_ps = legacy_timestamp_ps or 0
+        for index, value in enumerate(samples):
+            channel = index % ADC_CHANNELS
+            adc_data.append({
+                "index": counters["sample_index"],
+                "timestamp": picoseconds_to_seconds(timestamp_ps),
+                "timestamp_ps": timestamp_ps,
+                "channel": channel,
+                "raw": value,
+                "voltage": SerialReader.adc_to_voltage(value),
+            })
+            counters["sample_index"] += 1
+        return True
+
+    if msg_type == MSG_ADC_BATCH:
+        batch = SerialReader.decode_adc_batch(payload)
+        if batch is None:
+            return True
+
+        track_batch_gap(adc_stats, batch.start_time_ps, batch.sample_interval_ps, batch.sample_count)
+
+        for index, value in enumerate(batch.samples):
+            channel = index % max(batch.channel_count, 1)
+            entry_timestamp_ps = batch.start_time_ps + index * batch.sample_interval_ps
+            adc_data.append({
+                "index": counters["sample_index"],
+                "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
+                "timestamp_ps": entry_timestamp_ps,
+                "channel": channel,
+                "raw": value,
+                "voltage": SerialReader.adc_to_voltage(value),
+            })
+            counters["sample_index"] += 1
+        return True
+
+    return False
+
+
+def drain_capture_frames_after_stop(
+    reader: SerialReader,
+    pin_data: list[dict],
+    adc_data: list[dict],
+    counters: dict[str, int],
+    pin_stats: dict,
+    adc_stats: dict,
+    device_messages: set[str],
+    device_state: dict,
+    capture_start_time: float,
+    drain_timeout: float = 0.25,
+) -> None:
+    """Consume any queued or late stop-time frames after CMD_STOP returns."""
+    deadline = time.monotonic() + drain_timeout
+
+    while time.monotonic() < deadline:
+        result = reader.receive_frame(timeout=min(0.05, max(deadline - time.monotonic(), 0.01)))
+        if result is None:
+            continue
+
+        msg_type, payload = result
+        if handle_device_message(msg_type, payload, device_messages, device_state):
+            continue
+
+        consume_capture_frame(
+            msg_type,
+            payload,
+            pin_data,
+            adc_data,
+            counters,
+            pin_stats,
+            adc_stats,
+            legacy_timestamp_ps=seconds_to_picoseconds(time.time() - capture_start_time),
+        )
+
+
 def new_batch_stream_stats(name: str) -> dict:
     """Create overflow and batch-gap tracking state for one stream."""
     return {
@@ -155,6 +779,8 @@ def new_batch_stream_stats(name: str) -> dict:
         "previous_batch_size": None,
         "estimated_missing_samples": 0,
         "estimated_missing_batches": 0.0,
+        "first_batch_start_ps": None,
+        "last_batch_end_ps": None,
     }
 
 
@@ -162,9 +788,13 @@ def track_batch_gap(stats: dict, start_ps: int, interval_ps: int, sample_count: 
     """Estimate missing samples between two received batches using timestamps."""
     stats["batch_count"] += 1
 
+    batch_end_ps = start_ps + max(sample_count, 0) * max(interval_ps, 0)
     previous_batch_end_ps = stats["previous_batch_end_ps"]
     previous_interval_ps = stats["previous_interval_ps"]
     previous_batch_size = stats["previous_batch_size"]
+
+    if stats["first_batch_start_ps"] is None:
+        stats["first_batch_start_ps"] = start_ps
 
     if previous_batch_end_ps is not None:
         gap_ps = start_ps - previous_batch_end_ps
@@ -178,9 +808,10 @@ def track_batch_gap(stats: dict, start_ps: int, interval_ps: int, sample_count: 
                 if reference_batch_size:
                     stats["estimated_missing_batches"] += missing_samples / reference_batch_size
 
-    stats["previous_batch_end_ps"] = start_ps + max(sample_count, 0) * max(interval_ps, 0)
+    stats["previous_batch_end_ps"] = batch_end_ps
     stats["previous_interval_ps"] = interval_ps if interval_ps > 0 else previous_interval_ps
     stats["previous_batch_size"] = sample_count if sample_count > 0 else previous_batch_size
+    stats["last_batch_end_ps"] = batch_end_ps
 
 
 def empty_overflow_detail() -> dict:
@@ -214,15 +845,21 @@ def print_capture_summary(
     mode: int,
     duration_s: float,
     output: str | None,
+    digital_requested: bool,
     pin_data: list[dict],
     adc_data: list[dict],
     pin_stats: dict,
     adc_stats: dict,
     overflow_details: dict[str, dict],
+    warn_on_short_digital_span: bool = True,
 ) -> None:
     """Print measured capture span and overflow estimates to stderr."""
     requested_duration_ps = seconds_to_picoseconds(duration_s)
     destination = output or "stdout"
+    if digital_requested and pin_stats["first_batch_start_ps"] is not None:
+        digital_span_ps = max(0, pin_stats["last_batch_end_ps"] - pin_stats["first_batch_start_ps"])
+    else:
+        digital_span_ps = capture_entries_span_ps(pin_data) if digital_requested else 0
     print(
         f"Capture complete: requested={format_duration_ps(requested_duration_ps)} output={destination}",
         file=sys.stderr,
@@ -230,7 +867,7 @@ def print_capture_summary(
 
     if mode == MODE_HAT:
         print(
-            f"Digital stream: samples={len(pin_data)} span={format_duration_ps(capture_entries_span_ps(pin_data))} "
+            f"Digital stream: samples={len(pin_data)} span={format_duration_ps(digital_span_ps)} "
             f"batches={pin_stats['batch_count']}",
             file=sys.stderr,
         )
@@ -240,10 +877,24 @@ def print_capture_summary(
             f"batches={adc_stats['batch_count']}",
             file=sys.stderr,
         )
-        if pin_data:
+        if digital_requested:
             print(
-                f"Digital stream: samples={len(pin_data)} span={format_duration_ps(capture_entries_span_ps(pin_data))} "
+                f"Digital stream: samples={len(pin_data)} span={format_duration_ps(digital_span_ps)} "
                 f"batches={pin_stats['batch_count']}",
+                file=sys.stderr,
+            )
+
+    if warn_on_short_digital_span and digital_requested and requested_duration_ps > 0:
+        shortfall_ps = max(0, requested_duration_ps - digital_span_ps)
+        if (
+            shortfall_ps >= DIGITAL_CAPTURE_SHORT_SPAN_WARNING_MIN_PS
+            and digital_span_ps < int(requested_duration_ps * DIGITAL_CAPTURE_SHORT_SPAN_WARNING_RATIO)
+        ):
+            print(
+                "Warning: realized digital coverage was much shorter than requested: "
+                f"requested={format_duration_ps(requested_duration_ps)} "
+                f"span={format_duration_ps(digital_span_ps)} "
+                f"shortfall={format_duration_ps(shortfall_ps)}",
                 file=sys.stderr,
             )
 
@@ -397,6 +1048,61 @@ def cmd_capture(args):
     duration = args.duration
     output = args.output
     port = require_port(args)
+    digital_requested = mode == MODE_HAT or (mode == MODE_OSCILLOSCOPE and args.digital == "on")
+
+    try:
+        ensure_rate_options_compatible(args)
+        selected_pin_mask = parse_pin_selection(
+            args.pins,
+            args.pin_mask,
+            allowed_digital_pin_mask(mode),
+        )
+        active_pin_mask = selected_pin_mask or allowed_digital_pin_mask(mode)
+        capture_stream_mode = resolve_capture_digital_stream_mode(args)
+        adc_sample_rate_hz = default_osc_adc_sample_rate(args) if mode == MODE_OSCILLOSCOPE else None
+        default_digital_sample_rate_hz = None
+        if digital_requested and args.pin_rate is None and args.pin_divider is None:
+            if mode == MODE_OSCILLOSCOPE and adc_sample_rate_hz is not None:
+                default_digital_sample_rate_hz = auto_osc_digital_sample_rate(
+                    capture_stream_mode,
+                    active_pin_mask,
+                    adc_sample_rate_hz,
+                )
+            else:
+                default_digital_sample_rate_hz = auto_digital_sample_rate(
+                    capture_stream_mode,
+                    active_pin_mask,
+                )
+        hat_digital_trigger = parse_hat_digital_trigger_args(
+            args,
+            mode,
+            selected_pin_mask,
+            default_digital_sample_rate_hz,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    hat_digital_trigger_enabled = hat_digital_trigger is not None
+    digital_sample_rate_hz = None
+    if digital_requested:
+        if args.pin_rate is not None:
+            digital_sample_rate_hz = args.pin_rate
+        elif args.pin_divider is None:
+            digital_sample_rate_hz = default_digital_sample_rate_hz
+
+    if not digital_requested and selected_pin_mask is not None:
+        print("Error: digital pin selection requires digital capture to be enabled", file=sys.stderr)
+        sys.exit(2)
+    if mode != MODE_OSCILLOSCOPE and args.adc_rate is not None:
+        print("Error: --adc-rate requires --mode oscilloscope", file=sys.stderr)
+        sys.exit(2)
+    if (
+        not digital_requested
+        and (getattr(args, "digital_stream", None) is not None or args.digital_export != DIGITAL_EXPORT_FULL)
+    ):
+        print("Error: digital stream options require digital capture to be enabled", file=sys.stderr)
+        sys.exit(2)
 
     reader = SerialReader(port)
     if not reader.connect():
@@ -417,8 +1123,29 @@ def cmd_capture(args):
 
     if mode == MODE_OSCILLOSCOPE:
         reader.configure_digital_enabled(args.digital == "on")
+        if adc_sample_rate_hz is not None and not reader.configure_adc_rate(adc_sample_rate_hz):
+            print("Error: Failed to configure ADC sample rate", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
 
-    if args.pin_divider != 1.0:
+    if digital_requested and selected_pin_mask is not None:
+        if not configure_runtime_digital_pin_mask(reader, mode, selected_pin_mask):
+            print("Error: Failed to configure digital pin mask", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+
+    if digital_requested:
+        if not configure_runtime_digital_stream_mode(reader, mode, capture_stream_mode):
+            print("Error: Failed to configure digital stream mode", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+
+    if digital_requested and digital_sample_rate_hz is not None:
+        if not configure_runtime_digital_rate(reader, mode, digital_sample_rate_hz):
+            print("Error: Failed to configure digital sample rate", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+    elif digital_requested and args.pin_divider is not None:
         if mode == MODE_HAT:
             if not reader.configure_hat_divider(args.pin_divider):
                 print("Error: Failed to configure hat-mode digital divider", file=sys.stderr)
@@ -428,6 +1155,50 @@ def cmd_capture(args):
             print("Error: Failed to configure oscilloscope digital divider", file=sys.stderr)
             reader.disconnect()
             sys.exit(1)
+
+    if mode == MODE_HAT:
+        if hat_digital_trigger_enabled:
+            (
+                trigger_pin,
+                trigger_edge,
+                pre_trigger_us,
+                post_trigger_us,
+                timeout_ms,
+            ) = hat_digital_trigger
+            if not reader.configure_hat_digital_trigger(
+                True,
+                trigger_pin,
+                trigger_edge,
+                pre_trigger_us,
+                post_trigger_us,
+                timeout_ms,
+            ):
+                print("Error: Failed to configure hat-mode digital trigger", file=sys.stderr)
+                reader.disconnect()
+                sys.exit(1)
+        elif not reader.configure_hat_digital_trigger(False, 0, TRIGGER_NONE, 0, 1, 1):
+            print("Error: Failed to disable hat-mode digital trigger", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+
+    if digital_requested:
+        estimated_rate_hz = digital_sample_rate_hz
+        if estimated_rate_hz is None and args.pin_divider is not None:
+            estimated_rate_hz = int(HAT_TRIGGER_BASE_SAMPLE_RATE_HZ / max(args.pin_divider, 1.0))
+        if estimated_rate_hz is not None:
+            maybe_warn_pre_capture_digital_overflow(
+                duration,
+                estimated_rate_hz,
+                digital_bytes_per_sample(capture_stream_mode, active_pin_mask),
+            )
+
+    if mode == MODE_OSCILLOSCOPE:
+        maybe_warn_stream_transport_budget(
+            adc_sample_rate_hz,
+            digital_sample_rate_hz if digital_requested else None,
+            capture_stream_mode,
+            active_pin_mask,
+        )
 
     # Start sampling
     if not reader.start_sampling():
@@ -439,7 +1210,10 @@ def cmd_capture(args):
     pin_data = []
     adc_data = []
     start_time = time.time()
-    sample_index = 0
+    counters = {
+        "sample_index": 0,
+        "pin_raw_sample_index": 0,
+    }
     device_messages: set[str] = set()
     device_state: dict = {
         "overflow_messages": [],
@@ -450,106 +1224,87 @@ def cmd_capture(args):
     }
     pin_stats = new_batch_stream_stats("digital")
     adc_stats = new_batch_stream_stats("analog")
+    device_completed_capture = False
 
-    while running and (time.time() - start_time) < duration:
-        result = reader.receive_frame(timeout=0.1)
+    while running:
+        remaining_duration = duration - (time.time() - start_time)
+        if remaining_duration <= 0:
+            break
+
+        result = reader.receive_frame(timeout=min(0.05, max(remaining_duration, 0.001)))
         if result is None:
             continue
 
         msg_type, payload = result
+        if (
+            hat_digital_trigger_enabled
+            and msg_type == MSG_STATUS
+            and payload
+            and payload[0] == STATUS_OK
+        ):
+            device_completed_capture = True
+            break
+        if (
+            hat_digital_trigger_enabled
+            and msg_type == MSG_ERROR
+            and payload
+            and payload[0] != STATUS_OVERFLOW
+        ):
+            handle_device_message(msg_type, payload, device_messages, device_state)
+            device_completed_capture = True
+            break
         if handle_device_message(msg_type, payload, device_messages, device_state):
             continue
 
-        timestamp = time.time() - start_time
-        timestamp_ps = seconds_to_picoseconds(timestamp)
-
-        if msg_type == MSG_PIN_DATA:
-            snapshots = SerialReader.decode_pin_data(payload)
-            for snap in snapshots:
-                pin_data.append({
-                    "index": sample_index,
-                    "raw_sample_index": sample_index,
-                    "timestamp": timestamp,
-                    "timestamp_ps": timestamp_ps,
-                    "gpio_raw": snap,
-                })
-                sample_index += 1
-
-        elif msg_type == MSG_PIN_BATCH:
-            batch = SerialReader.decode_pin_batch(payload)
-            if batch is None:
-                continue
-
-            track_batch_gap(pin_stats, batch.start_time_ps, batch.sample_interval_ps, batch.sample_count)
-
-            for offset, snap in enumerate(batch.snapshots):
-                entry_timestamp_ps = (
-                    batch.start_time_ps + offset * batch.sample_interval_ps
-                )
-                pin_data.append({
-                    "index": sample_index,
-                    "raw_sample_index": sample_index,
-                    "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
-                    "timestamp_ps": entry_timestamp_ps,
-                    "gpio_raw": snap,
-                })
-                sample_index += 1
-
-        elif msg_type == MSG_ADC_DATA:
-            samples = SerialReader.decode_adc_data(payload)
-            for i, val in enumerate(samples):
-                ch = i % ADC_CHANNELS
-                adc_data.append({
-                    "index": sample_index,
-                    "timestamp": timestamp,
-                    "timestamp_ps": timestamp_ps,
-                    "channel": ch,
-                    "raw": val,
-                    "voltage": SerialReader.adc_to_voltage(val),
-                })
-                sample_index += 1
-
-        elif msg_type == MSG_ADC_BATCH:
-            batch = SerialReader.decode_adc_batch(payload)
-            if batch is None:
-                continue
-
-            track_batch_gap(adc_stats, batch.start_time_ps, batch.sample_interval_ps, batch.sample_count)
-
-            for i, val in enumerate(batch.samples):
-                ch = i % max(batch.channel_count, 1)
-                entry_timestamp_ps = batch.start_time_ps + i * batch.sample_interval_ps
-                adc_data.append({
-                    "index": sample_index,
-                    "timestamp": picoseconds_to_seconds(entry_timestamp_ps),
-                    "timestamp_ps": entry_timestamp_ps,
-                    "channel": ch,
-                    "raw": val,
-                    "voltage": SerialReader.adc_to_voltage(val),
-                })
-                sample_index += 1
+        consume_capture_frame(
+            msg_type,
+            payload,
+            pin_data,
+            adc_data,
+            counters,
+            pin_stats,
+            adc_stats,
+            legacy_timestamp_ps=seconds_to_picoseconds(time.time() - start_time),
+        )
 
     # Stop
-    reader.stop_sampling()
+    if not device_completed_capture and not reader.stop_sampling():
+        print("Warning: failed to confirm stop command", file=sys.stderr)
+    drain_capture_frames_after_stop(
+        reader,
+        pin_data,
+        adc_data,
+        counters,
+        pin_stats,
+        adc_stats,
+        device_messages,
+        device_state,
+        start_time,
+    )
     reader.disconnect()
 
     # Write CSV
     if output:
         _write_capture_csv(output, mode, pin_data, adc_data, args.digital_export)
-        print(f"Captured {sample_index} samples to {output}")
+        print(f"Captured {counters['sample_index']} samples to {output}")
     else:
         # Write to stdout
         _write_capture_stdout(mode, pin_data, adc_data, args.digital_export)
+
+    if digital_requested:
+        emit_active_pin_summary(build_digital_capture_from_entries(pin_data))
 
     print_capture_summary(
         mode,
         duration_s=duration,
         output=output,
+        digital_requested=digital_requested,
         pin_data=pin_data,
         adc_data=adc_data,
         pin_stats=pin_stats,
         adc_stats=adc_stats,
         overflow_details=device_state.get("overflow_details", {}),
+        warn_on_short_digital_span=not hat_digital_trigger_enabled,
     )
 
 
@@ -688,6 +1443,49 @@ def cmd_monitor(args):
     """Live monitoring mode — prints data to stdout continuously."""
     mode = MODE_HAT if args.mode == "hat" else MODE_OSCILLOSCOPE
     port = require_port(args)
+    digital_requested = mode == MODE_HAT or (mode == MODE_OSCILLOSCOPE and args.digital == "on")
+
+    try:
+        ensure_rate_options_compatible(args)
+        selected_pin_mask = parse_pin_selection(
+            args.pins,
+            args.pin_mask,
+            allowed_digital_pin_mask(mode),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    active_pin_mask = selected_pin_mask or allowed_digital_pin_mask(mode)
+    stream_mode = (
+        DIGITAL_STREAM_CHOICES[args.digital_stream]
+        if args.digital_stream is not None
+        else DIGITAL_STREAM_PACKED
+    )
+    adc_sample_rate_hz = default_osc_adc_sample_rate(args) if mode == MODE_OSCILLOSCOPE else None
+    digital_sample_rate_hz = None
+    if digital_requested:
+        if args.pin_rate is not None:
+            digital_sample_rate_hz = args.pin_rate
+        elif args.pin_divider is None:
+            if mode == MODE_OSCILLOSCOPE and adc_sample_rate_hz is not None:
+                digital_sample_rate_hz = auto_osc_digital_sample_rate(
+                    stream_mode,
+                    active_pin_mask,
+                    adc_sample_rate_hz,
+                )
+            else:
+                digital_sample_rate_hz = auto_digital_sample_rate(stream_mode, active_pin_mask)
+
+    if not digital_requested and selected_pin_mask is not None:
+        print("Error: digital pin selection requires digital capture to be enabled", file=sys.stderr)
+        sys.exit(2)
+    if mode != MODE_OSCILLOSCOPE and args.adc_rate is not None:
+        print("Error: --adc-rate requires --mode oscilloscope", file=sys.stderr)
+        sys.exit(2)
+    if not digital_requested and args.digital_stream is not None and stream_mode != DIGITAL_STREAM_RAW:
+        print("Error: digital streaming requires digital capture to be enabled", file=sys.stderr)
+        sys.exit(2)
 
     reader = SerialReader(port)
     if not reader.connect():
@@ -701,8 +1499,33 @@ def cmd_monitor(args):
 
     if mode == MODE_OSCILLOSCOPE:
         reader.configure_digital_enabled(args.digital == "on")
+        if adc_sample_rate_hz is not None and not reader.configure_adc_rate(adc_sample_rate_hz):
+            print("Error: Failed to configure ADC sample rate", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+    elif not reader.configure_hat_digital_trigger(False, 0, TRIGGER_NONE, 0, 1, 1):
+        print("Error: Failed to disable hat-mode digital trigger", file=sys.stderr)
+        reader.disconnect()
+        sys.exit(1)
 
-    if args.pin_divider != 1.0:
+    if digital_requested and selected_pin_mask is not None:
+        if not configure_runtime_digital_pin_mask(reader, mode, selected_pin_mask):
+            print("Error: Failed to configure digital pin mask", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+
+    if digital_requested:
+        if not configure_runtime_digital_stream_mode(reader, mode, stream_mode):
+            print("Error: Failed to configure digital stream mode", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+
+    if digital_requested and digital_sample_rate_hz is not None:
+        if not configure_runtime_digital_rate(reader, mode, digital_sample_rate_hz):
+            print("Error: Failed to configure digital sample rate", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
+    elif digital_requested and args.pin_divider is not None:
         if mode == MODE_HAT:
             if not reader.configure_hat_divider(args.pin_divider):
                 print("Error: Failed to configure hat-mode digital divider", file=sys.stderr)
@@ -712,6 +1535,14 @@ def cmd_monitor(args):
             print("Error: Failed to configure oscilloscope digital divider", file=sys.stderr)
             reader.disconnect()
             sys.exit(1)
+
+    if mode == MODE_OSCILLOSCOPE:
+        maybe_warn_stream_transport_budget(
+            adc_sample_rate_hz,
+            digital_sample_rate_hz if digital_requested else None,
+            stream_mode,
+            active_pin_mask,
+        )
 
     if not reader.start_sampling():
         print("Error: Failed to start sampling", file=sys.stderr)
@@ -775,6 +1606,37 @@ def _print_json(msg_type: int, payload: bytes):
             }
             print(json.dumps(obj), flush=True)
 
+    elif msg_type == MSG_PIN_EDGE_BATCH:
+        batch = SerialReader.decode_pin_edge_batch(payload)
+        if batch is not None:
+            obj = {
+                "type": "pin_edge_batch",
+                "timestamp": ts,
+                "start_time_ps": batch.start_time_ps,
+                "sample_interval_ps": batch.sample_interval_ps,
+                "sample_count": batch.sample_count,
+                "raw_sample_count": batch.raw_sample_count,
+                "pin_mask": batch.pin_mask,
+                "sample_offsets": batch.sample_offsets,
+                "snapshots": batch.snapshots,
+            }
+            print(json.dumps(obj), flush=True)
+
+    elif msg_type == MSG_PIN_PACKED_BATCH:
+        batch = SerialReader.decode_pin_packed_batch(payload)
+        if batch is not None:
+            obj = {
+                "type": "pin_packed_batch",
+                "timestamp": ts,
+                "start_time_ps": batch.start_time_ps,
+                "sample_interval_ps": batch.sample_interval_ps,
+                "sample_count": batch.sample_count,
+                "pin_mask": batch.pin_mask,
+                "pin_count": batch.pin_count,
+                "snapshots": batch.snapshots,
+            }
+            print(json.dumps(obj), flush=True)
+
     elif msg_type == MSG_ADC_BATCH:
         batch = SerialReader.decode_adc_batch(payload)
         if batch is not None:
@@ -817,6 +1679,26 @@ def _print_text(msg_type: int, payload: bytes, mode: int):
                 flush=True,
             )
 
+    elif msg_type == MSG_PIN_EDGE_BATCH:
+        batch = SerialReader.decode_pin_edge_batch(payload)
+        if batch is not None:
+            start_s = batch.start_time_ps / 1_000_000_000_000.0
+            print(
+                f"PIN_EDGE_BATCH edges={batch.sample_count} raw_samples={batch.raw_sample_count} "
+                f"start={start_s:.6f}s interval_ps={batch.sample_interval_ps}",
+                flush=True,
+            )
+
+    elif msg_type == MSG_PIN_PACKED_BATCH:
+        batch = SerialReader.decode_pin_packed_batch(payload)
+        if batch is not None:
+            start_s = batch.start_time_ps / 1_000_000_000_000.0
+            print(
+                f"PIN_PACKED_BATCH count={batch.sample_count} pins={batch.pin_count} "
+                f"start={start_s:.6f}s interval_ps={batch.sample_interval_ps}",
+                flush=True,
+            )
+
     elif msg_type == MSG_ADC_BATCH:
         batch = SerialReader.decode_adc_batch(payload)
         if batch is not None:
@@ -840,11 +1722,109 @@ def cmd_config(args):
         sys.exit(1)
 
     success = True
+    mode = None
+
+    try:
+        ensure_rate_options_compatible(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        success = False
 
     if args.mode:
         mode = MODE_HAT if args.mode == "hat" else MODE_OSCILLOSCOPE
         if not reader.set_mode(mode):
             success = False
+
+    if args.pin_divider is not None and args.pin_rate is None:
+        if mode is None:
+            print("Error: --pin-divider requires --mode", file=sys.stderr)
+            success = False
+        elif mode == MODE_HAT:
+            if not reader.configure_hat_divider(args.pin_divider):
+                success = False
+        elif not reader.configure_osc_digital_divider(args.pin_divider):
+            success = False
+
+    if args.pin_rate is not None:
+        if mode is None:
+            print("Error: --pin-rate requires --mode", file=sys.stderr)
+            success = False
+        elif not configure_runtime_digital_rate(reader, mode, args.pin_rate):
+            success = False
+
+    if args.adc_rate is not None:
+        if mode is None or mode != MODE_OSCILLOSCOPE:
+            print("Error: --adc-rate requires --mode oscilloscope", file=sys.stderr)
+            success = False
+        elif not reader.configure_adc_rate(args.adc_rate):
+            success = False
+
+    if args.pins or args.pin_mask:
+        if mode is None:
+            print("Error: digital pin selection requires --mode", file=sys.stderr)
+            success = False
+        else:
+            try:
+                pin_mask = parse_pin_selection(args.pins, args.pin_mask, allowed_digital_pin_mask(mode))
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                success = False
+            else:
+                if pin_mask is not None and not configure_runtime_digital_pin_mask(reader, mode, pin_mask):
+                    success = False
+
+    if args.digital_stream:
+        if mode is None:
+            print("Error: --digital-stream requires --mode", file=sys.stderr)
+            success = False
+        elif not configure_runtime_digital_stream_mode(
+            reader,
+            mode,
+            DIGITAL_STREAM_CHOICES[args.digital_stream],
+        ):
+            success = False
+
+    hat_trigger_requested = args.hat_trigger_disable or hat_trigger_args_used(args)
+    if hat_trigger_requested:
+        if mode is None or mode != MODE_HAT:
+            print("Error: hat digital trigger options require --mode hat", file=sys.stderr)
+            success = False
+        elif args.hat_trigger_disable:
+            if hat_trigger_args_used(args):
+                print(
+                    "Error: use either --hat-trigger-disable or --hat-trigger-pin with trigger settings",
+                    file=sys.stderr,
+                )
+                success = False
+            elif not reader.configure_hat_digital_trigger(False, 0, TRIGGER_NONE, 0, 1, 1):
+                success = False
+        else:
+            try:
+                hat_digital_trigger = parse_hat_digital_trigger_args(args, mode)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                success = False
+            else:
+                if hat_digital_trigger is None:
+                    print("Error: --hat-trigger-pin is required to enable hat digital trigger", file=sys.stderr)
+                    success = False
+                else:
+                    (
+                        trigger_pin,
+                        trigger_edge,
+                        pre_trigger_us,
+                        post_trigger_us,
+                        timeout_ms,
+                    ) = hat_digital_trigger
+                    if not reader.configure_hat_digital_trigger(
+                        True,
+                        trigger_pin,
+                        trigger_edge,
+                        pre_trigger_us,
+                        post_trigger_us,
+                        timeout_ms,
+                    ):
+                        success = False
 
     if args.trigger and args.trigger != "none":
         trigger_map = {"rising": 1, "falling": 2, "both": 3}
@@ -872,6 +1852,7 @@ def cmd_protocol(args):
 
     try:
         capture = load_capture_csv(str(input_path))
+        emit_active_pin_summary(capture)
 
         if args.decoder == "uart":
             if args.data_pin is None or args.baud is None:
@@ -965,11 +1946,36 @@ def main():
                              help="Trigger level (0-4095)")
     sub_capture.add_argument("--digital", choices=["on", "off"], default="on",
                              help="Enable or disable oscilloscope-mode digital capture")
-    sub_capture.add_argument("--pin-divider", type=float, default=1.0,
+    sub_capture.add_argument("--pin-divider", type=float, default=None,
                              help="Digital PIO clock divider (1.0 = fastest)")
+    sub_capture.add_argument("--pin-rate", type=parse_sample_rate,
+                             help="Digital GPIO snapshot rate, for example 100k or 2M")
+    sub_capture.add_argument("--adc-rate", type=parse_sample_rate,
+                             help="Oscilloscope aggregate ADC sample rate (default: 200k), for example 400k")
+    sub_capture.add_argument("--pins", type=str,
+                             help="Comma-separated GPIO list or ranges for digital capture (for example 0,1,4-6)")
+    sub_capture.add_argument("--pin-mask", type=str,
+                             help="Raw digital pin mask (for example 0x0000003F)")
     sub_capture.add_argument("--digital-export", choices=[DIGITAL_EXPORT_FULL, DIGITAL_EXPORT_EDGE],
                              default=DIGITAL_EXPORT_FULL,
-                             help="Hat-mode digital export style")
+                             help="Digital export style; 'edge' also enables device-side edge streaming")
+    sub_capture.add_argument("--digital-stream", choices=sorted(DIGITAL_STREAM_CHOICES),
+                             default=None,
+                             help="Device-side digital stream mode (default: packed, or edge for edge export)")
+    sub_capture.add_argument("--hat-trigger-pin", "--digital-trigger-pin", dest="hat_trigger_pin", type=int,
+                             help="Hat-mode GPIO pin used as the digital trigger")
+    sub_capture.add_argument("--hat-trigger-edge", "--digital-trigger-edge", dest="hat_trigger_edge",
+                             choices=sorted(DIGITAL_TRIGGER_EDGE_CHOICES),
+                             help="Hat-mode digital trigger edge (default: rising)")
+    sub_capture.add_argument("--hat-pre-trigger-us", "--digital-pre-trigger-us", dest="hat_pre_trigger_us",
+                             type=int,
+                             help="Hat-mode pre-trigger window in microseconds")
+    sub_capture.add_argument("--hat-post-trigger-us", "--digital-post-trigger-us", dest="hat_post_trigger_us",
+                             type=int,
+                             help="Hat-mode post-trigger window in microseconds")
+    sub_capture.add_argument("--hat-trigger-timeout-ms", "--digital-trigger-timeout-ms",
+                             dest="hat_trigger_timeout_ms", type=int,
+                             help="Hat-mode trigger timeout in milliseconds")
 
     # monitor
     sub_monitor = subparsers.add_parser("monitor", help="Live monitoring (continuous)")
@@ -979,8 +1985,19 @@ def main():
                              help="Output format")
     sub_monitor.add_argument("--digital", choices=["on", "off"], default="on",
                              help="Enable or disable oscilloscope-mode digital capture")
-    sub_monitor.add_argument("--pin-divider", type=float, default=1.0,
+    sub_monitor.add_argument("--pin-divider", type=float, default=None,
                              help="Digital PIO clock divider (1.0 = fastest)")
+    sub_monitor.add_argument("--pin-rate", type=parse_sample_rate,
+                             help="Digital GPIO snapshot rate, for example 100k or 2M")
+    sub_monitor.add_argument("--adc-rate", type=parse_sample_rate,
+                             help="Oscilloscope aggregate ADC sample rate (default: 200k), for example 400k")
+    sub_monitor.add_argument("--pins", type=str,
+                             help="Comma-separated GPIO list or ranges for digital capture (for example 0,1,4-6)")
+    sub_monitor.add_argument("--pin-mask", type=str,
+                             help="Raw digital pin mask (for example 0x0000003F)")
+    sub_monitor.add_argument("--digital-stream", choices=sorted(DIGITAL_STREAM_CHOICES),
+                             default=None,
+                             help="Device-side digital stream mode (default: packed)")
 
     # config
     sub_config = subparsers.add_parser("config", help="Configure device")
@@ -994,6 +2011,30 @@ def main():
                             help="Trigger level (0-4095)")
     sub_config.add_argument("--digital", choices=["on", "off"],
                             help="Enable or disable oscilloscope-mode digital capture")
+    sub_config.add_argument("--pin-divider", type=float,
+                            help="Digital PIO clock divider (requires --mode)")
+    sub_config.add_argument("--pin-rate", type=parse_sample_rate,
+                            help="Digital GPIO snapshot rate (requires --mode)")
+    sub_config.add_argument("--adc-rate", type=parse_sample_rate,
+                            help="Oscilloscope aggregate ADC sample rate (requires --mode oscilloscope)")
+    sub_config.add_argument("--pins", type=str,
+                            help="Comma-separated GPIO list or ranges for digital capture (requires --mode)")
+    sub_config.add_argument("--pin-mask", type=str,
+                            help="Raw digital pin mask (requires --mode)")
+    sub_config.add_argument("--digital-stream", choices=sorted(DIGITAL_STREAM_CHOICES),
+                            help="Device-side digital stream mode (requires --mode)")
+    sub_config.add_argument("--hat-trigger-pin", type=int,
+                            help="Hat-mode GPIO pin used as the digital trigger")
+    sub_config.add_argument("--hat-trigger-edge", choices=sorted(DIGITAL_TRIGGER_EDGE_CHOICES),
+                            help="Hat-mode digital trigger edge (default: rising)")
+    sub_config.add_argument("--hat-pre-trigger-us", type=int,
+                            help="Hat-mode pre-trigger window in microseconds")
+    sub_config.add_argument("--hat-post-trigger-us", type=int,
+                            help="Hat-mode post-trigger window in microseconds")
+    sub_config.add_argument("--hat-trigger-timeout-ms", type=int,
+                            help="Hat-mode trigger timeout in milliseconds")
+    sub_config.add_argument("--hat-trigger-disable", action="store_true",
+                            help="Disable hat-mode digital trigger")
 
     # protocol
     sub_protocol = subparsers.add_parser(

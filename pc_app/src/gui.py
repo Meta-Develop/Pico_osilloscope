@@ -30,11 +30,13 @@ from serial_reader import (
     ADCBatch,
     PinBatch,
     SerialReader,
+    DIGITAL_STREAM_RAW,
     MODE_HAT,
     MODE_OSCILLOSCOPE,
     MSG_ADC_BATCH,
     MSG_ADC_DATA,
     MSG_PIN_BATCH,
+    MSG_PIN_PACKED_BATCH,
     MSG_PIN_DATA,
     MSG_TRIGGER,
 )
@@ -104,6 +106,11 @@ class SerialWorker(QThread):
 
             elif msg_type == MSG_PIN_BATCH:
                 batch = SerialReader.decode_pin_batch(payload)
+                if batch is not None:
+                    self.pin_batch_received.emit(batch)
+
+            elif msg_type == MSG_PIN_PACKED_BATCH:
+                batch = SerialReader.decode_pin_packed_batch(payload)
                 if batch is not None:
                     self.pin_batch_received.emit(batch)
 
@@ -611,8 +618,18 @@ class OscilloscopeWindow(QMainWindow):
 
         if self.reader and self.reader.connected:
             self.reader.set_mode(mode)
+            self._configure_raw_digital_stream_mode()
             if mode == MODE_OSCILLOSCOPE:
                 self.reader.configure_digital_enabled(self.panel.digital_enabled())
+
+    def _configure_raw_digital_stream_mode(self) -> bool:
+        if not self.reader or not self.reader.connected:
+            return False
+
+        if self.current_mode == MODE_HAT:
+            return self.reader.configure_hat_stream_mode(DIGITAL_STREAM_RAW)
+
+        return self.reader.configure_osc_digital_stream_mode(DIGITAL_STREAM_RAW)
 
     def _on_start(self) -> None:
         if not self.reader or not self.reader.connected:
@@ -635,6 +652,10 @@ class OscilloscopeWindow(QMainWindow):
             ):
                 self.statusBar().showMessage("Failed to configure trigger")
                 return
+
+        if not self._configure_raw_digital_stream_mode():
+            self.statusBar().showMessage("Failed to configure raw digital stream mode")
+            return
 
         if not self.reader.start_sampling():
             self.statusBar().showMessage("Failed to start sampling")

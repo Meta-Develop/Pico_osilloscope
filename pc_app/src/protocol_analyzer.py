@@ -116,6 +116,17 @@ class DigitalCapture:
     sample_indexes: list[int]
 
 
+@dataclass(slots=True, frozen=True)
+class ActivePinSummary:
+    """Observed activity summary for one GPIO pin in a digital capture."""
+
+    pin: int
+    transition_count: int
+    starts_high: bool
+    ends_high: bool
+    ever_high: bool
+
+
 @dataclass(slots=True)
 class ProtocolEvent:
     """Decoded protocol event."""
@@ -172,6 +183,77 @@ def load_capture_csv(path: str) -> DigitalCapture:
         pin_count=pin_count,
         sample_indexes=sample_indexes,
     )
+
+
+def summarize_active_pins(capture: DigitalCapture) -> list[ActivePinSummary]:
+    """Summarize per-pin activity from capture snapshots."""
+    if capture.pin_count <= 0 or not capture.snapshots:
+        return []
+
+    mask = (1 << capture.pin_count) - 1
+    start_snapshot = capture.snapshots[0] & mask
+    end_snapshot = capture.snapshots[-1] & mask
+    seen_high = start_snapshot
+    transition_counts = [0] * capture.pin_count
+    previous = start_snapshot
+
+    for snapshot in capture.snapshots[1:]:
+        current = snapshot & mask
+        seen_high |= current
+        changed = previous ^ current
+        while changed:
+            changed_bit = changed & -changed
+            pin = changed_bit.bit_length() - 1
+            transition_counts[pin] += 1
+            changed ^= changed_bit
+        previous = current
+
+    summaries: list[ActivePinSummary] = []
+    for pin in range(capture.pin_count):
+        bit = 1 << pin
+        ever_high = bool(seen_high & bit)
+        transition_count = transition_counts[pin]
+        if not ever_high and transition_count == 0:
+            continue
+        summaries.append(
+            ActivePinSummary(
+                pin=pin,
+                transition_count=transition_count,
+                starts_high=bool(start_snapshot & bit),
+                ends_high=bool(end_snapshot & bit),
+                ever_high=ever_high,
+            )
+        )
+
+    return summaries
+
+
+def format_active_pin_summary(summary: list[ActivePinSummary]) -> str:
+    """Format a concise active-pin summary suitable for stderr output."""
+    if not summary:
+        return "Active pins: none"
+
+    prefix = "Active pins: "
+    continuation_prefix = " " * len(prefix)
+    lines: list[str] = []
+    current_line = prefix
+
+    for item in summary:
+        item_text = f"GPIO{item.pin}(edges={item.transition_count})"
+        if item.transition_count == 0 and item.ever_high:
+            item_text = f"GPIO{item.pin}(edges=0,static-high)"
+
+        separator = "" if current_line == prefix else ", "
+        candidate = f"{current_line}{separator}{item_text}"
+        if len(candidate) <= 88 or current_line == prefix:
+            current_line = candidate
+            continue
+
+        lines.append(current_line)
+        current_line = f"{continuation_prefix}{item_text}"
+
+    lines.append(current_line)
+    return "\n".join(lines)
 
 
 def decode_uart(
