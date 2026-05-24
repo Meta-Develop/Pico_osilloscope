@@ -2,9 +2,13 @@
 build/
 firmware/build/
 
-# Agent workspace (private, not for public repo)
+# Local/private tooling (not for public repo)
+.agents/
 .agent/
 AGENTS.md
+.github/agents/
+.github/hooks/
+.github/copilot-instructions.md
 
 # IDE/Editor
 .vscode/
