@@ -12,19 +12,21 @@
 
 /* ---------- Operating Modes ---------- */
 #define MODE_HAT          0   /* All GPIO as digital logic */
-#define MODE_OSCILLOSCOPE 1   /* 4ch ADC + remaining digital */
+#define MODE_OSCILLOSCOPE 1   /* 3ch external ADC + remaining digital */
 
 /* ---------- GPIO Configuration ---------- */
 #define GPIO_COUNT        30  /* GPIO0-GPIO29 */
 #define GPIO_LED          25  /* Onboard LED */
-#define GPIO_ADC_START    26  /* First ADC-capable GPIO */
-#define GPIO_ADC_END      29  /* Last ADC-capable GPIO */
+#define GPIO_ADC_START    26  /* First external ADC-capable GPIO */
+#define GPIO_ADC_END      28  /* Last external ADC-capable GPIO */
+#define GPIO_ADC_VSYS     29  /* Internal VSYS/3 ADC input on Pico 2 */
 
 /* GPIO23 and GPIO24 are not exposed on Pico 2 */
 #define GPIO_NOT_EXPOSED_0 23
 #define GPIO_NOT_EXPOSED_1 24
 
-/* Hat mode: all exposed GPIOs as digital except the onboard LED */
+/* Hat mode keeps the existing GPIO0-GPIO29 digital output schema. */
+/* GPIO29 is internal on Pico 2 and is not an oscilloscope analog probe. */
 /* Oscilloscope mode digital: GPIO0-22 */
 #define HAT_DIGITAL_MASK  0x3C7FFFFF  /* GPIO0-22, GPIO26-29 (bit mask) */
 #define OSC_DIGITAL_MASK  0x007FFFFF  /* GPIO0-22 (bit mask) */
@@ -36,17 +38,18 @@
 #define PIO_SAMPLE_LOOP_CYCLES 2u
 
 /* ---------- ADC Configuration ---------- */
-#define ADC_CHANNELS      4   /* ADC0-ADC3 (GPIO26-29) */
+#define ADC_CHANNELS      3   /* External ADC0-ADC2 (GPIO26-GPIO28) */
+#define ADC_CHANNEL_MASK  0x07u
 #define ADC_RESOLUTION    12  /* 12-bit */
 #define ADC_MAX_VALUE     4095
 #define ADC_VREF          3.3f
 #define ADC_MAX_SAMPLE_RATE 500000  /* 500 ksps shared */
 
-/* Default sample rate per channel (4ch round-robin) */
+/* Default sample rate per external channel */
 #define ADC_DEFAULT_RATE  (ADC_MAX_SAMPLE_RATE / ADC_CHANNELS)
 
 /* ---------- Sampling Buffers ---------- */
-#define ADC_BUFFER_SIZE   4096   /* Samples per ADC buffer (DMA) */
+#define ADC_BUFFER_SIZE   4092   /* Samples per ADC buffer; divisible by ADC_CHANNELS */
 #define PIN_BUFFER_SIZE   4096   /* GPIO snapshots per buffer */
 #define USB_TX_BUFFER_SIZE 8192  /* USB CDC TX FIFO bytes */
 

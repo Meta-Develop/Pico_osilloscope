@@ -1,8 +1,8 @@
 /**
- * adc_sampler.c — 4-Channel ADC Sampler
+ * adc_sampler.c — External ADC Sampler
  *
  * DMA-based continuous ADC sampling with ping-pong buffer scheme.
- * Round-robin across enabled channels (up to 4).
+ * Round-robin across enabled external channels.
  */
 
 #include "adc_sampler.h"
@@ -23,7 +23,7 @@ static bool running = false;
 static float clock_divider = 0.0f;
 
 /* DMA ring buffers */
-static uint16_t __attribute__((aligned(ADC_BUFFER_SIZE * sizeof(uint16_t))))
+static uint16_t __attribute__((aligned(4)))
     adc_buffers[ADC_BUFFER_COUNT][ADC_BUFFER_SIZE];
 static uint16_t *dma_target_buffer = adc_buffers[0];
 static volatile uint32_t dma_target_index = 0;
@@ -116,7 +116,7 @@ static void adc_sampler_capture_partial_buffer(void) {
 }
 
 void adc_sampler_init(uint8_t channel_mask) {
-    channel_mask_config = channel_mask & 0x0F;
+    channel_mask_config = channel_mask & ADC_CHANNEL_MASK;
 
     adc_init();
 
@@ -319,6 +319,10 @@ void adc_sampler_set_sample_rate(uint32_t sample_rate_hz) {
 
     if (sample_rate_hz == 0) {
         return;
+    }
+
+    if (sample_rate_hz > ADC_MAX_SAMPLE_RATE) {
+        sample_rate_hz = ADC_MAX_SAMPLE_RATE;
     }
 
     if (adc_clock_hz == 0) {

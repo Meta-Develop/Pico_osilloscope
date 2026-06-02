@@ -4,8 +4,8 @@ Simple oscilloscope and logic analyzer built on Raspberry Pi Pico 2 (RP2350).
 
 ## Features
 
-- **Hat Mode**: Stacks on a target Pico 2, monitors all GPIO pins as digital logic (27 channels)
-- **Oscilloscope Mode**: 4-channel 12-bit analog (ADC0-ADC3) + 23 digital channels
+- **Hat Mode**: Stacks on a target Pico 2, monitors external GPIO pins as digital logic
+- **Oscilloscope Mode**: 3-channel 12-bit external analog (ADC0-ADC2) + 23 digital channels
 - **High-Speed Sampling**: PIO-based digital capture tracks `clk_sys` and defaults to a 360 MHz target build clock
 - **Protocol Analyzer**: Offline UART, I2C, and SPI decode from digital capture CSV exports
 - **CLI Interface**: Command-line tool for capture, monitoring, and export
@@ -27,15 +27,17 @@ for long captures.
 
 #### Hat Mode (All Digital)
 
-All GPIO pins read as digital logic. GPIO26-29 are used as digital inputs (NOT ADC).
+External GPIO pins read as digital logic. GPIO26-GPIO28 are used as digital inputs
+in this mode, not ADC. The CSV schema keeps GPIO0-GPIO29 columns for stable exports.
 
 | Pins | Function | Count |
 |------|----------|-------|
 | GPIO0-22 | Digital logic | 23 |
-| GPIO26-29 | Digital logic | 4 |
+| GPIO26-28 | Digital logic | 3 |
 | GPIO25 | Status LED | 1 |
+| GPIO29 | Internal VSYS/3 board signal, not an external target pin | 0 |
 
-**Total monitored: 27 pins**
+**Total external monitored: 26 pins**
 
 #### Oscilloscope Mode (Analog + Digital)
 
@@ -44,11 +46,12 @@ All GPIO pins read as digital logic. GPIO26-29 are used as digital inputs (NOT A
 | GPIO26 (ADC0) | Analog CH1, 12-bit | 1 |
 | GPIO27 (ADC1) | Analog CH2, 12-bit | 1 |
 | GPIO28 (ADC2) | Analog CH3, 12-bit | 1 |
-| GPIO29 (ADC3) | Analog CH4, 12-bit | 1 |
 | GPIO0-22 | Digital logic | 23 |
 | GPIO25 | Status LED | 1 |
 
-**Total: 4 analog + 23 digital = 27 channels**
+ADC3 on GPIO29 is used internally on Pico 2 for VSYS/3 measurement and is not a default external probe channel.
+
+**Total: 3 external analog + 23 digital = 26 capture channels**
 
 ## Building
 
@@ -229,8 +232,8 @@ python pc_app/src/gui.py --port COM3 --mode oscilloscope
 
 ### GUI Features
 
-- **Analog Waveform Display**: 4-channel real-time voltage plots with per-channel color coding
-- **Digital Logic Analyzer**: Multi-channel digital waveform view for all GPIO pins
+- **Analog Waveform Display**: 3-channel real-time voltage plots with per-channel color coding
+- **Digital Logic Analyzer**: Multi-channel digital waveform view for available external GPIO signals
 - **Timestamp X-Axis**: Plot time is based on firmware batch timestamps instead of sample index
 - **Trigger Control**: Interactive trigger level line (draggable), edge mode selection
 - **Channel Toggles**: Enable/disable individual ADC channels
@@ -241,7 +244,7 @@ python pc_app/src/gui.py --port COM3 --mode oscilloscope
 
 ### Mode Switching
 
-- **Hat Mode**: Shows digital logic analyzer only (all 27 monitored GPIO pins)
+- **Hat Mode**: Shows digital logic analyzer only for available external GPIO signals
 - **Oscilloscope Mode**: Split view with analog waveforms (top) and digital logic (bottom)
 
 ## CSV Format
@@ -276,6 +279,14 @@ index,timestamp,timestamp_ps,channel,raw,voltage
 
 Samples are interleaved by channel in round-robin order.
 
+When oscilloscope digital capture is enabled and `--output` is used, the analog CSV above is
+preserved at the requested path and digital samples are written to a sibling file named
+`<name>.digital.csv`. The digital sibling uses the same columns as hat-mode digital CSV exports.
+
+When oscilloscope digital capture is enabled and no output path is used, stdout is a mixed CSV
+with a leading `stream` column. Analog rows use `stream=analog`; digital rows use
+`stream=digital` and include `gpio_raw` plus GPIO columns.
+
 ## JSON Output Format
 
 When using `--format json` with the `monitor` command, each line is a JSON object:
@@ -291,7 +302,7 @@ Oscilloscope and hat monitoring now also emit batch-oriented JSON records for hi
 ```json
 {"type": "pin_batch", "start_time_ps": 0, "sample_interval_ps": 13333, "sample_count": 2042, "pin_mask": 4194303, "snapshots": [123, 456]}
 {"type": "pin_packed_batch", "start_time_ps": 0, "sample_interval_ps": 4000000, "sample_count": 250, "pin_mask": 4194303, "pin_count": 22, "snapshots": [123, 456]}
-{"type": "adc_batch", "start_time_ps": 0, "sample_interval_ps": 2000000, "sample_count": 4086, "channel_count": 4, "samples": [2048, 1024]}
+{"type": "adc_batch", "start_time_ps": 0, "sample_interval_ps": 2000000, "sample_count": 4086, "channel_count": 3, "samples": [2048, 1024]}
 ```
 
 ## Communication Protocol
@@ -324,9 +335,9 @@ firmware/           Pico 2 firmware (C, Pico SDK)
 │   ├── config.h        Pin mapping and protocol constants
 │   ├── main.c          Entry point and mode selection
 │   ├── hat_mode.c/h    All-digital GPIO monitoring
-│   ├── osc_mode.c/h    4ch analog + digital monitoring
+│   ├── osc_mode.c/h    3ch external analog + digital monitoring
 │   ├── pin_monitor.c/h PIO-based GPIO sampling
-│   ├── adc_sampler.c/h DMA-based 4ch ADC sampling
+│   ├── adc_sampler.c/h DMA-based external ADC sampling
 │   └── usb_comm.c/h    USB CDC serial protocol
 pc_app/             PC application (Python)
 ├── src/

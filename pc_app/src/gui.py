@@ -41,7 +41,7 @@ from serial_reader import (
     MSG_TRIGGER,
 )
 
-ADC_CHANNELS = 4
+ADC_CHANNELS = 3
 ADC_MAX = 4095
 ADC_VREF = 3.3
 DIGITAL_DISPLAY_PINS = list(range(0, 23)) + list(range(25, 30))
@@ -433,7 +433,7 @@ class ControlPanel(QWidget):
 
         trig_layout.addWidget(QLabel("Channel:"), 1, 0)
         self.trig_channel = QSpinBox()
-        self.trig_channel.setRange(0, 3)
+        self.trig_channel.setRange(0, ADC_CHANNELS - 1)
         trig_layout.addWidget(self.trig_channel, 1, 1)
 
         trig_layout.addWidget(QLabel("Level:"), 2, 0)

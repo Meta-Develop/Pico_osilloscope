@@ -1,7 +1,7 @@
 /**
- * osc_mode.c — Oscilloscope Mode: 4ch Analog + Digital
+ * osc_mode.c — Oscilloscope Mode: 3ch External Analog + Digital
  *
- * ADC0-ADC3 (GPIO26-29): 12-bit analog sampling via DMA
+ * ADC0-ADC2 (GPIO26-GPIO28): 12-bit analog sampling via DMA
  * GPIO0-22: digital logic channels via PIO
  * Supports edge-based triggering on ADC channels.
  */
@@ -21,6 +21,7 @@ static uint8_t trigger_channel = 0;
 static uint8_t trigger_mode = TRIGGER_NONE;
 static uint16_t trigger_level = ADC_MAX_VALUE / 2;
 static uint16_t last_adc_value = 0;
+static bool trigger_baseline_valid = false;
 static bool triggered = false;
 static bool osc_digital_enabled = true;
 static uint32_t osc_pin_mask = OSC_DIGITAL_MASK;
@@ -30,6 +31,85 @@ static uint32_t osc_edge_snapshots[PIN_BUFFER_SIZE];
 
 static bool osc_mode_valid_pin_mask(uint32_t pin_mask) {
     return pin_mask != 0 && (pin_mask & ~OSC_DIGITAL_MASK) == 0;
+}
+
+static void osc_mode_reset_trigger_state(void) {
+    triggered = false;
+    trigger_baseline_valid = false;
+    last_adc_value = 0;
+}
+
+static void osc_mode_send_trigger_event(uint16_t value) {
+    uint8_t trig_payload[4];
+
+    trig_payload[0] = trigger_channel;
+    trig_payload[1] = trigger_mode;
+    trig_payload[2] = (uint8_t)(value & 0xFF);
+    trig_payload[3] = (uint8_t)((value >> 8) & 0xFF);
+    usb_comm_send_frame(MSG_TRIGGER, trig_payload, sizeof(trig_payload));
+}
+
+static bool osc_mode_check_trigger_sample(uint16_t value) {
+    bool trig = false;
+
+    if (trigger_mode == TRIGGER_NONE) {
+        return false;
+    }
+
+    if (!trigger_baseline_valid) {
+        last_adc_value = value;
+        trigger_baseline_valid = true;
+        return false;
+    }
+
+    switch (trigger_mode) {
+    case TRIGGER_RISING:
+        trig = (last_adc_value < trigger_level && value >= trigger_level);
+        break;
+    case TRIGGER_FALLING:
+        trig = (last_adc_value >= trigger_level && value < trigger_level);
+        break;
+    case TRIGGER_BOTH:
+        trig = ((last_adc_value < trigger_level && value >= trigger_level) ||
+                (last_adc_value >= trigger_level && value < trigger_level));
+        break;
+    default:
+        break;
+    }
+
+    last_adc_value = value;
+    return trig;
+}
+
+static void osc_mode_scan_trigger_samples(const uint16_t *samples,
+                                          uint32_t sample_count,
+                                          uint8_t channel_count) {
+    if (trigger_mode == TRIGGER_NONE || triggered || samples == NULL ||
+        channel_count == 0 || trigger_channel >= channel_count) {
+        return;
+    }
+
+    for (uint32_t index = trigger_channel; index < sample_count; index += channel_count) {
+        if (osc_mode_check_trigger_sample(samples[index])) {
+            triggered = true;
+            osc_mode_send_trigger_event(samples[index]);
+            break;
+        }
+    }
+}
+
+static void osc_mode_send_adc_samples(uint64_t start_time_ps,
+                                      uint64_t sample_interval_ps,
+                                      uint16_t *samples,
+                                      uint32_t sample_count) {
+    uint8_t channel_count = adc_sampler_channel_count();
+
+    osc_mode_scan_trigger_samples(samples, sample_count, channel_count);
+    usb_comm_send_adc_batches(start_time_ps,
+                              sample_interval_ps,
+                              channel_count,
+                              samples,
+                              sample_count);
 }
 
 static bool osc_mode_send_adc_ready_buffer(uint16_t *adc_buf) {
@@ -44,11 +124,7 @@ static bool osc_mode_send_adc_ready_buffer(uint16_t *adc_buf) {
         return false;
     }
 
-    usb_comm_send_adc_batches(adc_start_time_ps,
-                              adc_interval_ps,
-                              adc_sampler_channel_count(),
-                              adc_buf,
-                              adc_count);
+    osc_mode_send_adc_samples(adc_start_time_ps, adc_interval_ps, adc_buf, adc_count);
     return true;
 }
 
@@ -66,11 +142,7 @@ static void osc_mode_send_adc_partial_buffer(uint16_t *adc_buf) {
                                                   &adc_interval_ps);
 
     if (adc_count > 0) {
-        usb_comm_send_adc_batches(adc_start_time_ps,
-                                  adc_interval_ps,
-                                  adc_sampler_channel_count(),
-                                  adc_buf,
-                                  adc_count);
+        osc_mode_send_adc_samples(adc_start_time_ps, adc_interval_ps, adc_buf, adc_count);
     }
 }
 
@@ -160,8 +232,7 @@ bool osc_mode_apply_trigger_config(const uint8_t *payload, uint16_t length) {
     trigger_channel = payload[0];
     trigger_mode = payload[1];
     trigger_level = level;
-    triggered = false;
-    last_adc_value = 0;
+    osc_mode_reset_trigger_state();
     return true;
 }
 
@@ -285,39 +356,14 @@ bool osc_mode_apply_config(const uint8_t *payload, uint16_t length) {
     return false;
 }
 
-static bool check_trigger(uint16_t value) {
-    if (trigger_mode == TRIGGER_NONE) {
-        return true; /* Always pass */
-    }
-
-    bool trig = false;
-
-    switch (trigger_mode) {
-    case TRIGGER_RISING:
-        trig = (last_adc_value < trigger_level && value >= trigger_level);
-        break;
-    case TRIGGER_FALLING:
-        trig = (last_adc_value >= trigger_level && value < trigger_level);
-        break;
-    case TRIGGER_BOTH:
-        trig = ((last_adc_value < trigger_level && value >= trigger_level) ||
-                (last_adc_value >= trigger_level && value < trigger_level));
-        break;
-    }
-
-    last_adc_value = value;
-    return trig;
-}
-
 void osc_mode_init(void) {
-    /* All 4 ADC channels enabled */
-    adc_sampler_init(0x0F);
+    /* External ADC0-ADC2 enabled. ADC3 is Pico 2 internal VSYS/3. */
+    adc_sampler_init(ADC_CHANNEL_MASK);
 
     /* Digital channels: GPIO0-22 */
     pin_monitor_init(osc_pin_mask);
 
-    triggered = false;
-    last_adc_value = 0;
+    osc_mode_reset_trigger_state();
 }
 
 int osc_mode_run(void) {
@@ -327,6 +373,7 @@ int osc_mode_run(void) {
     uint8_t cmd_type;
     uint16_t cmd_len;
 
+    osc_mode_reset_trigger_state();
     adc_sampler_start();
     if (osc_digital_enabled) {
         pin_monitor_start();
@@ -389,37 +436,7 @@ int osc_mode_run(void) {
         }
 
         /* Stream ADC data */
-        uint64_t adc_start_time_ps;
-        uint64_t adc_interval_ps;
-        uint32_t adc_count = adc_sampler_read(adc_buf,
-                              ADC_BUFFER_SIZE,
-                              &adc_start_time_ps,
-                              &adc_interval_ps);
-        if (adc_count > 0) {
-            /* Check trigger if configured */
-            if (trigger_mode != TRIGGER_NONE && !triggered) {
-                uint8_t num_ch = adc_sampler_channel_count();
-                for (uint32_t i = trigger_channel; i < adc_count; i += num_ch) {
-                    if (check_trigger(adc_buf[i])) {
-                        triggered = true;
-                        /* Send trigger notification */
-                        uint8_t trig_payload[4];
-                        trig_payload[0] = trigger_channel;
-                        trig_payload[1] = trigger_mode;
-                        trig_payload[2] = (uint8_t)(adc_buf[i] & 0xFF);
-                        trig_payload[3] = (uint8_t)((adc_buf[i] >> 8) & 0xFF);
-                        usb_comm_send_frame(MSG_TRIGGER, trig_payload, 4);
-                        break;
-                    }
-                }
-            }
-
-            usb_comm_send_adc_batches(adc_start_time_ps,
-                                      adc_interval_ps,
-                                      adc_sampler_channel_count(),
-                                      adc_buf,
-                                      adc_count);
-        }
+        osc_mode_send_adc_ready_buffer(adc_buf);
         osc_mode_report_adc_overruns();
 
         /* Stream digital pin data */

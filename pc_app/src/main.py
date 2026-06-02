@@ -57,8 +57,9 @@ from serial_reader import (
 
 # GPIO pin names for display
 HAT_PIN_COUNT = 30
-ADC_CHANNELS = 4
+ADC_CHANNELS = 3
 ADC_GPIO_START = 26
+ADC_MAX_VALUE = 4095
 TIME_SCALE_PS = 1_000_000_000_000
 OSC_DIGITAL_PIN_MASK = (1 << 23) - 1
 HAT_DIGITAL_PIN_MASK = OSC_DIGITAL_PIN_MASK | 0x3C000000
@@ -88,6 +89,7 @@ DIGITAL_TRIGGER_EDGE_CHOICES = {
     "falling": TRIGGER_FALLING,
     "both": TRIGGER_BOTH,
 }
+OSC_TRIGGER_MODE_CHOICES = DIGITAL_TRIGGER_EDGE_CHOICES
 DEFAULT_HAT_TRIGGER_EDGE = "rising"
 DEFAULT_HAT_PRE_TRIGGER_US = 0
 DEFAULT_HAT_POST_TRIGGER_US = 1000
@@ -604,6 +606,28 @@ def parse_hat_digital_trigger_args(
     )
 
 
+def parse_osc_trigger_args(args, mode: int | None) -> tuple[int, int, int] | None:
+    """Validate oscilloscope trigger options and return firmware payload fields."""
+    trigger_name = getattr(args, "trigger", None)
+    if not trigger_name or trigger_name == "none":
+        return None
+
+    if mode is not None and mode != MODE_OSCILLOSCOPE:
+        raise ValueError("oscilloscope trigger requires --mode oscilloscope")
+
+    channel = int(getattr(args, "channel", 0))
+    level = int(getattr(args, "level", ADC_MAX_VALUE // 2))
+
+    if channel < 0 or channel >= ADC_CHANNELS:
+        raise ValueError(
+            f"oscilloscope trigger channel must be between 0 and {ADC_CHANNELS - 1}"
+        )
+    if level < 0 or level > ADC_MAX_VALUE:
+        raise ValueError(f"oscilloscope trigger level must be between 0 and {ADC_MAX_VALUE}")
+
+    return channel, OSC_TRIGGER_MODE_CHOICES[trigger_name], level
+
+
 def consume_capture_frame(
     msg_type: int,
     payload: bytes,
@@ -1079,6 +1103,7 @@ def cmd_capture(args):
             selected_pin_mask,
             default_digital_sample_rate_hz,
         )
+        osc_trigger = parse_osc_trigger_args(args, mode)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -1116,10 +1141,12 @@ def cmd_capture(args):
         sys.exit(1)
 
     # Configure trigger if in oscilloscope mode
-    if mode == MODE_OSCILLOSCOPE and args.trigger != "none":
-        trigger_map = {"rising": 1, "falling": 2, "both": 3}
-        trig_mode = trigger_map.get(args.trigger, 0)
-        reader.configure_trigger(args.channel, trig_mode, args.level)
+    if osc_trigger is not None:
+        trigger_channel, trigger_mode, trigger_level = osc_trigger
+        if not reader.configure_trigger(trigger_channel, trigger_mode, trigger_level):
+            print("Error: Failed to configure oscilloscope trigger", file=sys.stderr)
+            reader.disconnect()
+            sys.exit(1)
 
     if mode == MODE_OSCILLOSCOPE:
         reader.configure_digital_enabled(args.digital == "on")
@@ -1285,11 +1312,30 @@ def cmd_capture(args):
 
     # Write CSV
     if output:
-        _write_capture_csv(output, mode, pin_data, adc_data, args.digital_export)
-        print(f"Captured {counters['sample_index']} samples to {output}")
+        digital_output = _write_capture_csv(
+            output,
+            mode,
+            pin_data,
+            adc_data,
+            args.digital_export,
+            write_osc_digital=digital_requested,
+        )
+        if digital_output:
+            print(
+                f"Captured {len(adc_data)} analog samples to {output}; "
+                f"{len(pin_data)} digital samples to {digital_output}"
+            )
+        else:
+            print(f"Captured {counters['sample_index']} samples to {output}")
     else:
         # Write to stdout
-        _write_capture_stdout(mode, pin_data, adc_data, args.digital_export)
+        _write_capture_stdout(
+            mode,
+            pin_data,
+            adc_data,
+            args.digital_export,
+            include_osc_digital=digital_requested,
+        )
 
     if digital_requested:
         emit_active_pin_summary(build_digital_capture_from_entries(pin_data))
@@ -1308,73 +1354,206 @@ def cmd_capture(args):
     )
 
 
+def osc_digital_output_path(path: str) -> str:
+    """Return the sibling CSV path for oscilloscope digital samples."""
+    output_path = Path(path)
+    suffix = output_path.suffix or ".csv"
+    return str(output_path.with_name(f"{output_path.stem}.digital{suffix}"))
+
+
+def _digital_capture_entries(pin_data: list, digital_export: str) -> list:
+    """Return the digital entries to export for the selected digital style."""
+    if digital_export == DIGITAL_EXPORT_EDGE:
+        return compress_pin_data(pin_data)
+    return pin_data
+
+
+def _digital_capture_header(digital_export: str, include_gpio_columns: bool) -> list[str]:
+    """Return the digital capture CSV header."""
+    if digital_export == DIGITAL_EXPORT_EDGE:
+        header = [
+            "index",
+            "raw_sample_index",
+            "delta_samples",
+            "timestamp",
+            "timestamp_ps",
+            "delta_time_ps",
+            "gpio_raw",
+            "changed_mask",
+        ]
+    else:
+        header = ["index", "raw_sample_index", "timestamp", "timestamp_ps", "gpio_raw"]
+
+    if include_gpio_columns:
+        header.extend(f"GPIO{i}" for i in range(HAT_PIN_COUNT))
+    return header
+
+
+def _digital_capture_row(
+    entry: dict,
+    digital_export: str,
+    include_gpio_columns: bool,
+) -> list:
+    """Return one digital capture CSV row."""
+    timestamp_ps = entry_timestamp_ps(entry)
+    timestamp_s = picoseconds_to_seconds(timestamp_ps)
+    snapshot = entry["gpio_raw"]
+
+    if digital_export == DIGITAL_EXPORT_EDGE:
+        row = [
+            entry["index"],
+            pin_entry_raw_sample_index(entry),
+            entry["delta_samples"],
+            f"{timestamp_s:.12f}",
+            timestamp_ps,
+            entry["delta_time_ps"],
+            f"0x{snapshot:08X}",
+            f"0x{entry['changed_mask']:08X}",
+        ]
+    else:
+        row = [
+            entry["index"],
+            pin_entry_raw_sample_index(entry),
+            f"{timestamp_s:.12f}",
+            timestamp_ps,
+            f"0x{snapshot:08X}",
+        ]
+
+    if include_gpio_columns:
+        row.extend((snapshot >> pin) & 1 for pin in range(HAT_PIN_COUNT))
+    return row
+
+
+def _write_digital_capture_rows(
+    writer: csv.writer,
+    pin_data: list,
+    digital_export: str,
+    include_gpio_columns: bool,
+) -> None:
+    """Write digital capture rows to an open CSV writer."""
+    writer.writerow(_digital_capture_header(digital_export, include_gpio_columns))
+    for entry in _digital_capture_entries(pin_data, digital_export):
+        writer.writerow(_digital_capture_row(entry, digital_export, include_gpio_columns))
+
+
+def _write_digital_capture_csv(path: str, pin_data: list, digital_export: str) -> None:
+    """Write digital capture samples to a CSV file."""
+    with open(path, "w", newline="") as output_file:
+        writer = csv.writer(output_file)
+        _write_digital_capture_rows(writer, pin_data, digital_export, include_gpio_columns=True)
+
+
+def _write_analog_capture_rows(writer: csv.writer, adc_data: list) -> None:
+    """Write oscilloscope analog samples using the stable analog CSV schema."""
+    writer.writerow(["index", "timestamp", "timestamp_ps", "channel", "raw", "voltage"])
+    for entry in adc_data:
+        timestamp_ps = entry_timestamp_ps(entry)
+        timestamp_s = picoseconds_to_seconds(timestamp_ps)
+        writer.writerow([
+            entry["index"],
+            f"{timestamp_s:.12f}",
+            timestamp_ps,
+            entry["channel"],
+            entry["raw"],
+            f"{entry['voltage']:.4f}",
+        ])
+
+
 def _write_capture_csv(
     path: str,
     mode: int,
     pin_data: list,
     adc_data: list,
     digital_export: str = DIGITAL_EXPORT_FULL,
-):
-    """Write captured data to a CSV file."""
-    with open(path, "w", newline="") as f:
+    write_osc_digital: bool = False,
+) -> str | None:
+    """Write captured data to CSV and return any sibling digital CSV path."""
+    with open(path, "w", newline="") as output_file:
+        writer = csv.writer(output_file)
         if mode == MODE_HAT:
-            writer = csv.writer(f)
-            if digital_export == DIGITAL_EXPORT_EDGE:
-                entries = compress_pin_data(pin_data)
-                header = [
-                    "index",
-                    "raw_sample_index",
-                    "delta_samples",
-                    "timestamp",
-                    "timestamp_ps",
-                    "delta_time_ps",
-                    "gpio_raw",
-                    "changed_mask",
-                ]
-            else:
-                entries = pin_data
-                header = ["index", "raw_sample_index", "timestamp", "timestamp_ps", "gpio_raw"]
-            header.extend(f"GPIO{i}" for i in range(HAT_PIN_COUNT))
-            writer.writerow(header)
-            for entry in entries:
-                timestamp_ps = entry_timestamp_ps(entry)
-                timestamp_s = picoseconds_to_seconds(timestamp_ps)
-                snap = entry["gpio_raw"]
-                if digital_export == DIGITAL_EXPORT_EDGE:
-                    row = [
-                        entry["index"],
-                        pin_entry_raw_sample_index(entry),
-                        entry["delta_samples"],
-                        f"{timestamp_s:.12f}",
-                        timestamp_ps,
-                        entry["delta_time_ps"],
-                        f"0x{snap:08X}",
-                        f"0x{entry['changed_mask']:08X}",
-                    ]
-                else:
-                    row = [
-                        entry["index"],
-                        pin_entry_raw_sample_index(entry),
-                        f"{timestamp_s:.12f}",
-                        timestamp_ps,
-                        f"0x{snap:08X}",
-                    ]
-                row.extend((snap >> i) & 1 for i in range(HAT_PIN_COUNT))
-                writer.writerow(row)
-        else:
-            writer = csv.writer(f)
-            writer.writerow(["index", "timestamp", "timestamp_ps", "channel", "raw", "voltage"])
-            for entry in adc_data:
-                timestamp_ps = entry_timestamp_ps(entry)
-                timestamp_s = picoseconds_to_seconds(timestamp_ps)
-                writer.writerow([
-                    entry["index"],
-                    f"{timestamp_s:.12f}",
-                    timestamp_ps,
-                    entry["channel"],
-                    entry["raw"],
-                    f"{entry['voltage']:.4f}",
-                ])
+            _write_digital_capture_rows(writer, pin_data, digital_export, include_gpio_columns=True)
+            return None
+
+        _write_analog_capture_rows(writer, adc_data)
+
+    if mode == MODE_OSCILLOSCOPE and write_osc_digital:
+        digital_path = osc_digital_output_path(path)
+        _write_digital_capture_csv(digital_path, pin_data, digital_export)
+        return digital_path
+
+    return None
+
+
+def _write_osc_mixed_stdout(
+    writer: csv.writer,
+    pin_data: list,
+    adc_data: list,
+    digital_export: str,
+) -> None:
+    """Write analog and digital oscilloscope capture rows to one parseable CSV stream."""
+    header = [
+        "stream",
+        "index",
+        "raw_sample_index",
+        "timestamp",
+        "timestamp_ps",
+        "channel",
+        "raw",
+        "voltage",
+        "gpio_raw",
+        "changed_mask",
+        "delta_samples",
+        "delta_time_ps",
+    ]
+    header.extend(f"GPIO{i}" for i in range(HAT_PIN_COUNT))
+    writer.writerow(header)
+
+    combined_rows = []
+    for entry in adc_data:
+        combined_rows.append((entry_timestamp_ps(entry), 0, entry["index"], "analog", entry))
+    for entry in _digital_capture_entries(pin_data, digital_export):
+        combined_rows.append((entry_timestamp_ps(entry), 1, entry["index"], "digital", entry))
+
+    for _, _, _, stream_name, entry in sorted(combined_rows):
+        timestamp_ps = entry_timestamp_ps(entry)
+        timestamp_s = picoseconds_to_seconds(timestamp_ps)
+
+        if stream_name == "analog":
+            row = [
+                "analog",
+                entry["index"],
+                "",
+                f"{timestamp_s:.12f}",
+                timestamp_ps,
+                entry["channel"],
+                entry["raw"],
+                f"{entry['voltage']:.4f}",
+                "",
+                "",
+                "",
+                "",
+            ]
+            row.extend("" for _ in range(HAT_PIN_COUNT))
+            writer.writerow(row)
+            continue
+
+        snapshot = entry["gpio_raw"]
+        row = [
+            "digital",
+            entry["index"],
+            pin_entry_raw_sample_index(entry),
+            f"{timestamp_s:.12f}",
+            timestamp_ps,
+            "",
+            "",
+            "",
+            f"0x{snapshot:08X}",
+            f"0x{entry['changed_mask']:08X}" if digital_export == DIGITAL_EXPORT_EDGE else "",
+            entry["delta_samples"] if digital_export == DIGITAL_EXPORT_EDGE else "",
+            entry["delta_time_ps"] if digital_export == DIGITAL_EXPORT_EDGE else "",
+        ]
+        row.extend((snapshot >> pin) & 1 for pin in range(HAT_PIN_COUNT))
+        writer.writerow(row)
 
 
 def _write_capture_stdout(
@@ -1382,61 +1561,16 @@ def _write_capture_stdout(
     pin_data: list,
     adc_data: list,
     digital_export: str = DIGITAL_EXPORT_FULL,
+    include_osc_digital: bool = False,
 ):
     """Write captured data to stdout in CSV format."""
     writer = csv.writer(sys.stdout)
     if mode == MODE_HAT:
-        if digital_export == DIGITAL_EXPORT_EDGE:
-            entries = compress_pin_data(pin_data)
-            writer.writerow([
-                "index",
-                "raw_sample_index",
-                "delta_samples",
-                "timestamp",
-                "timestamp_ps",
-                "delta_time_ps",
-                "gpio_raw",
-                "changed_mask",
-            ])
-        else:
-            entries = pin_data
-            writer.writerow(["index", "raw_sample_index", "timestamp", "timestamp_ps", "gpio_raw"])
-
-        for entry in entries:
-            timestamp_ps = entry_timestamp_ps(entry)
-            timestamp_s = picoseconds_to_seconds(timestamp_ps)
-            if digital_export == DIGITAL_EXPORT_EDGE:
-                writer.writerow([
-                    entry["index"],
-                    pin_entry_raw_sample_index(entry),
-                    entry["delta_samples"],
-                    f"{timestamp_s:.12f}",
-                    timestamp_ps,
-                    entry["delta_time_ps"],
-                    f"0x{entry['gpio_raw']:08X}",
-                    f"0x{entry['changed_mask']:08X}",
-                ])
-            else:
-                writer.writerow([
-                    entry["index"],
-                    pin_entry_raw_sample_index(entry),
-                    f"{timestamp_s:.12f}",
-                    timestamp_ps,
-                    f"0x{entry['gpio_raw']:08X}",
-                ])
+        _write_digital_capture_rows(writer, pin_data, digital_export, include_gpio_columns=False)
+    elif include_osc_digital:
+        _write_osc_mixed_stdout(writer, pin_data, adc_data, digital_export)
     else:
-        writer.writerow(["index", "timestamp", "timestamp_ps", "channel", "raw", "voltage"])
-        for entry in adc_data:
-            timestamp_ps = entry_timestamp_ps(entry)
-            timestamp_s = picoseconds_to_seconds(timestamp_ps)
-            writer.writerow([
-                entry["index"],
-                f"{timestamp_s:.12f}",
-                timestamp_ps,
-                entry["channel"],
-                entry["raw"],
-                f"{entry['voltage']:.4f}",
-            ])
+        _write_analog_capture_rows(writer, adc_data)
 
 
 def cmd_monitor(args):
@@ -1826,19 +1960,28 @@ def cmd_config(args):
                     ):
                         success = False
 
-    if args.trigger and args.trigger != "none":
-        trigger_map = {"rising": 1, "falling": 2, "both": 3}
-        trig_mode = trigger_map.get(args.trigger, 0)
-        if not reader.configure_trigger(args.channel, trig_mode, args.level):
+    if success and args.trigger and args.trigger != "none":
+        try:
+            osc_trigger = parse_osc_trigger_args(args, mode)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
             success = False
+        else:
+            if osc_trigger is not None:
+                trigger_channel, trigger_mode, trigger_level = osc_trigger
+                if not reader.configure_trigger(trigger_channel, trigger_mode, trigger_level):
+                    print("Error: Failed to configure oscilloscope trigger", file=sys.stderr)
+                    success = False
 
-    if args.digital is not None:
+    if success and args.digital is not None:
         if not reader.configure_digital_enabled(args.digital == "on"):
             success = False
 
     result = {"status": "ok" if success else "error"}
     print(json.dumps(result))
     reader.disconnect()
+    if not success:
+        sys.exit(1)
 
 
 def cmd_protocol(args):
@@ -1941,9 +2084,9 @@ def main():
     sub_capture.add_argument("--trigger", "-t", choices=["none", "rising", "falling", "both"],
                              default="none", help="Trigger mode (osc mode only)")
     sub_capture.add_argument("--channel", "-c", type=int, default=0,
-                             help="Trigger channel (0-3)")
+                             help=f"Trigger channel (0-{ADC_CHANNELS - 1})")
     sub_capture.add_argument("--level", "-l", type=int, default=2048,
-                             help="Trigger level (0-4095)")
+                             help=f"Trigger level (0-{ADC_MAX_VALUE})")
     sub_capture.add_argument("--digital", choices=["on", "off"], default="on",
                              help="Enable or disable oscilloscope-mode digital capture")
     sub_capture.add_argument("--pin-divider", type=float, default=None,
@@ -2006,9 +2149,9 @@ def main():
     sub_config.add_argument("--trigger", "-t", choices=["none", "rising", "falling", "both"],
                             help="Trigger mode")
     sub_config.add_argument("--channel", "-c", type=int, default=0,
-                            help="Trigger channel (0-3)")
+                            help=f"Trigger channel (0-{ADC_CHANNELS - 1})")
     sub_config.add_argument("--level", "-l", type=int, default=2048,
-                            help="Trigger level (0-4095)")
+                            help=f"Trigger level (0-{ADC_MAX_VALUE})")
     sub_config.add_argument("--digital", choices=["on", "off"],
                             help="Enable or disable oscilloscope-mode digital capture")
     sub_config.add_argument("--pin-divider", type=float,

@@ -4,8 +4,6 @@ if (NOT DEFINED PICO_BOARD)
 	set(PICO_BOARD pico2 CACHE STRING "Target board")
 endif()
 
-set(PICO_NO_PICOTOOL 1 CACHE BOOL "Skip picotool dependency during local builds")
-
 if (NOT PICO_SDK_PATH AND NOT DEFINED ENV{PICO_SDK_PATH})
 	set(PICO_SDK_FETCH_FROM_GIT ON CACHE BOOL "Fetch Pico SDK automatically" FORCE)
 	set(PICO_SDK_FETCH_FROM_GIT_PATH

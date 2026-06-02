@@ -110,6 +110,32 @@ static uint16_t stream_chunk_limit_samples(uint64_t sample_interval_ps,
     return (uint16_t)time_limited_samples;
 }
 
+static bool valid_adc_channel_count(uint8_t channel_count) {
+    return channel_count > 0 && channel_count <= ADC_CHANNELS;
+}
+
+static uint16_t adc_stream_chunk_limit_samples(uint64_t sample_interval_ps,
+                                               uint16_t max_payload_samples,
+                                               uint8_t channel_count) {
+    uint16_t max_batch_samples;
+
+    if (!valid_adc_channel_count(channel_count) || max_payload_samples < channel_count) {
+        return 0;
+    }
+
+    max_batch_samples = stream_chunk_limit_samples(sample_interval_ps, max_payload_samples);
+    if (max_batch_samples < channel_count) {
+        return channel_count;
+    }
+
+    if (channel_count > 1) {
+        max_batch_samples = (uint16_t)(max_batch_samples -
+                                       (max_batch_samples % channel_count));
+    }
+
+    return max_batch_samples;
+}
+
 static bool usb_comm_write_all(const uint8_t *data, uint32_t length) {
     if (length == 0) {
         return true;
@@ -300,7 +326,7 @@ bool usb_comm_send_adc_batch(uint64_t start_time_ps,
                              uint16_t sample_count) {
     uint16_t payload_length;
 
-    if (sample_count == 0 || samples == NULL) {
+    if (sample_count == 0 || samples == NULL || !valid_adc_channel_count(channel_count)) {
         return false;
     }
 
@@ -324,7 +350,9 @@ bool usb_comm_send_adc_batches(uint64_t start_time_ps,
     const uint16_t max_payload_samples =
         (PROTO_MAX_PAYLOAD - PROTO_ADC_BATCH_OVERHEAD) / sizeof(uint16_t);
     const uint16_t max_batch_samples =
-        stream_chunk_limit_samples(sample_interval_ps, max_payload_samples);
+        adc_stream_chunk_limit_samples(sample_interval_ps,
+                                       max_payload_samples,
+                                       channel_count);
     uint32_t offset = 0;
     bool success = true;
 

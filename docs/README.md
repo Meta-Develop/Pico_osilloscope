@@ -13,13 +13,16 @@ Additional documentation for the Pico Oscilloscope project.
 
 ### Hat Mode
 
-All 27 usable GPIO pins are monitored as digital logic. PIO state machines
-sample all pins simultaneously for high-speed capture. GPIO26-29 are explicitly
-used as digital inputs, not ADC. Ideal for monitoring another Pico's bus
-signals, SPI, I2C, UART, etc.
+External target GPIO pins are monitored as digital logic. PIO state machines
+sample pins simultaneously for high-speed capture. GPIO26-GPIO28 are explicitly
+used as digital inputs, not ADC. GPIO29 is an internal Pico 2 board signal, not
+an external target pin. Ideal for monitoring another Pico's bus signals, SPI,
+I2C, UART, etc.
 
 ### Oscilloscope Mode
 
-4-channel 12-bit analog sampling via ADC0-ADC3 (GPIO26-29) using DMA for
-continuous capture at up to 500 ksps. Remaining GPIO0-22 serve as digital
-logic channels. Supports edge-based triggering on any ADC channel.
+3-channel 12-bit external analog sampling via ADC0-ADC2 (GPIO26-GPIO28)
+using DMA for continuous capture at up to 500 ksps. ADC3 on GPIO29 is Pico 2
+internal VSYS/3 measurement and is not part of the default external
+oscilloscope capture. Remaining GPIO0-22 serve as digital logic channels.
+Supports edge-based triggering on any external ADC channel.

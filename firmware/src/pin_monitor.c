@@ -1,7 +1,7 @@
 /**
  * pin_monitor.c — PIO-Based GPIO Pin Monitor
  *
- * Uses PIO to sample all GPIO pins in parallel at high speed.
+ * Uses PIO to sample the configured GPIO input span in parallel at high speed.
  * DMA transfers snapshots to memory buffer for processing.
  */
 
@@ -15,7 +15,7 @@
 #include "hardware/sync.h"
 #include "pico/stdlib.h"
 
-/* PIO program: read all GPIO pins and push to FIFO, looped via wrap. */
+/* PIO program: read the configured GPIO input span and push to FIFO. */
 static uint16_t pin_sample_program[] = { 0, 0 };
 
 static struct pio_program pin_sample_program_struct = {

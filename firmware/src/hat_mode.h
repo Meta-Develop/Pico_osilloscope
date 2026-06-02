@@ -1,7 +1,8 @@
 /**
  * hat_mode.h — Hat Mode: All-Digital GPIO Monitoring
  *
- * Monitors all TargetPico GPIO pins as digital logic.
+ * Monitors available external TargetPico GPIO signals as digital logic.
+ * Keeps the stable GPIO0-GPIO29 export schema for hat-mode snapshots.
  * Uses PIO for high-speed parallel sampling.
  */
 
@@ -13,7 +14,7 @@
 
 /**
  * Initialize hat mode.
- * Configures all GPIO pins as digital inputs and sets up PIO sampling.
+ * Configures hat-mode digital inputs and sets up PIO sampling.
  */
 void hat_mode_init(void);
 

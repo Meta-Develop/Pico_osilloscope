@@ -1,8 +1,8 @@
 /**
- * adc_sampler.h — 4-Channel ADC Sampler
+ * adc_sampler.h — External ADC Sampler
  *
  * DMA-based continuous ADC sampling for oscilloscope mode.
- * Supports 1-4 channel round-robin with configurable sample rate.
+ * Supports 1-3 external channels in round-robin with configurable sample rate.
  */
 
 #ifndef ADC_SAMPLER_H
@@ -14,7 +14,7 @@
 /**
  * Initialize ADC hardware and DMA for multi-channel sampling.
  *
- * @param channel_mask Bitmask of ADC channels to enable (0x0F = all 4)
+ * @param channel_mask Bitmask of external ADC channels to enable
  */
 void adc_sampler_init(uint8_t channel_mask);
 
@@ -84,7 +84,7 @@ void adc_sampler_set_sample_rate(uint32_t sample_rate_hz);
 /**
  * Get the number of active ADC channels.
  *
- * @return Channel count (1-4)
+ * @return Channel count (1-3)
  */
 uint8_t adc_sampler_channel_count(void);
 

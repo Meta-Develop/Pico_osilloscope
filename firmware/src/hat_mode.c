@@ -1,8 +1,9 @@
 /**
  * hat_mode.c — Hat Mode: All-Digital GPIO Monitoring
  *
- * All GPIO pins (GPIO0-22, GPIO25-29) are read as digital logic.
- * GPIO26-29 are explicitly NOT used as ADC in this mode.
+ * GPIO0-GPIO22 and GPIO26-GPIO29 are read as digital snapshot bits.
+ * GPIO26-GPIO28 are external digital inputs here, not ADC channels.
+ * GPIO29 remains in the stable snapshot schema but is internal on Pico 2.
  * PIO provides high-speed parallel sampling into DMA buffers.
  */
 

@@ -1,7 +1,7 @@
 /**
- * osc_mode.h — Oscilloscope Mode: 4ch Analog + Digital
+ * osc_mode.h — Oscilloscope Mode: 3ch External Analog + Digital
  *
- * ADC0-ADC3 for analog waveform capture.
+ * External ADC0-ADC2 for analog waveform capture.
  * Remaining GPIO as digital logic channels.
  */
 
@@ -13,7 +13,7 @@
 
 /**
  * Initialize oscilloscope mode.
- * Sets up ADC for 4-channel analog and PIO for digital monitoring.
+ * Sets up ADC for 3-channel external analog and PIO for digital monitoring.
  */
 void osc_mode_init(void);
 

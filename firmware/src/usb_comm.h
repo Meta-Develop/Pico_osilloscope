@@ -37,7 +37,7 @@ bool usb_comm_send_frame(uint8_t type, const uint8_t *payload, uint16_t length);
  *
  * @param start_time_ps      Stream-relative timestamp of the first sample
  * @param sample_interval_ps Interval between interleaved ADC samples
- * @param channel_count      Number of active ADC channels
+ * @param channel_count      Number of active external ADC channels
  * @param samples            ADC samples (interleaved by channel)
  * @param sample_count       Number of 16-bit samples in this batch
  * @return true on success
@@ -51,10 +51,11 @@ bool usb_comm_send_adc_batch(uint64_t start_time_ps,
 /**
  * Send one or more timestamped ADC sample batches.
  * Splits the sample stream into multiple protocol frames when needed.
+ * Non-final chunks preserve multi-channel sample phase.
  *
  * @param start_time_ps      Stream-relative timestamp of the first sample
  * @param sample_interval_ps Interval between interleaved ADC samples
- * @param channel_count      Number of active ADC channels
+ * @param channel_count      Number of active external ADC channels
  * @param samples            ADC samples (interleaved by channel)
  * @param sample_count       Number of 16-bit samples to send
  * @return true if all frames were sent successfully
