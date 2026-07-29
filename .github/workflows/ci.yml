@@ -59,6 +59,7 @@ jobs:
                 cmake=3.28.3-1build7 \
                 gcc-arm-none-eabi=15:13.2.rel1-2 \
                 libnewlib-arm-none-eabi=4.4.0.20231231-2 \
+                libstdc++-arm-none-eabi-newlib=15:13.2.rel1-2+26 \
                 ninja-build=1.11.1-2
               test "$(arm-none-eabi-gcc -dumpfullversion)" = "13.2.1"
               test "$(/usr/bin/cmake --version | head -n 1)" = "cmake version 3.28.3"
