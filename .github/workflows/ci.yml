@@ -1,0 +1,114 @@
+name: Public Repository CI
+
+"on":
+  push: {}
+  pull_request: {}
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    public-ci-${{ github.workflow }}-${{
+    github.event.pull_request.head.repo.full_name || github.repository }}-${{
+    github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate ${{ matrix.logic-unit }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - logic-unit: firmware-pico2
+            toolchain-version: GNU Arm Embedded 13.2.Rel1 / Pico SDK 2.3.0
+          - logic-unit: pc-app-python
+            toolchain-version: "3.12.11"
+    steps:
+      - name: Check out source without persisted credentials
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up locked Python
+        if: ${{ matrix.logic-unit == 'pc-app-python' }}
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: ${{ matrix.toolchain-version }}
+
+      - name: Set up and verify the locked toolchain
+        shell: bash
+        env:
+          LOGIC_UNIT: ${{ matrix.logic-unit }}
+          PICO_SDK_COMMIT: 98a542c1a62fb549ffb5d66a3e5892b06276b670
+          TOOLCHAIN_VERSION: ${{ matrix.toolchain-version }}
+        run: |
+          set -euo pipefail
+
+          case "$LOGIC_UNIT" in
+            firmware-pico2)
+              sudo apt-get update
+              sudo apt-get install --yes --no-install-recommends \
+                cmake=3.28.3-1build7 \
+                gcc-arm-none-eabi=15:13.2.rel1-2 \
+                libnewlib-arm-none-eabi=4.4.0.20231231-2 \
+                libstdc++-arm-none-eabi-newlib=15:13.2.rel1-2+26 \
+                ninja-build=1.11.1-2
+              test "$(arm-none-eabi-gcc -dumpfullversion)" = "13.2.1"
+              test "$(/usr/bin/cmake --version | head -n 1)" = "cmake version 3.28.3"
+              test "$(/usr/bin/ninja --version)" = "1.11.1"
+
+              sdk_path="$RUNNER_TEMP/pico-sdk"
+              git init --quiet "$sdk_path"
+              git -C "$sdk_path" remote add origin \
+                https://github.com/raspberrypi/pico-sdk.git
+              git -C "$sdk_path" fetch --depth 1 origin "$PICO_SDK_COMMIT"
+              test "$(git -C "$sdk_path" rev-parse FETCH_HEAD)" = "$PICO_SDK_COMMIT"
+              git -C "$sdk_path" checkout --quiet --detach FETCH_HEAD
+              git -C "$sdk_path" submodule update --init --depth 1
+              ;;
+            pc-app-python)
+              test "$(python --version)" = "Python $TOOLCHAIN_VERSION"
+              ;;
+            *)
+              echo "::error::Unknown CI logic unit: $LOGIC_UNIT"
+              exit 1
+              ;;
+          esac
+
+      - name: Run the project validation logic unit
+        shell: bash
+        env:
+          LOGIC_UNIT: ${{ matrix.logic-unit }}
+        run: |
+          set -euo pipefail
+
+          case "$LOGIC_UNIT" in
+            firmware-pico2)
+              PICO_SDK_PATH="$RUNNER_TEMP/pico-sdk" /usr/bin/cmake \
+                -S firmware \
+                -B "$RUNNER_TEMP/firmware-build" \
+                -G Ninja \
+                -DPICO_BOARD=pico2 \
+                -DPICO_NO_PICOTOOL=1
+              /usr/bin/cmake \
+                --build "$RUNNER_TEMP/firmware-build" \
+                --parallel 2
+              test -s "$RUNNER_TEMP/firmware-build/src/pico_oscilloscope.elf"
+              ;;
+            pc-app-python)
+              PYTHONPYCACHEPREFIX="$RUNNER_TEMP/python-cache" \
+                python -m compileall -q pc_app/src
+              ;;
+            *)
+              echo "::error::Unknown CI logic unit: $LOGIC_UNIT"
+              exit 1
+              ;;
+          esac
