@@ -1,11 +1,7 @@
 name: Public Repository CI
 
-"on":
-  push: {}
-  pull_request: {}
-  schedule:
-    - cron: "17 3 * * *"
-  workflow_dispatch: {}
+on:
+  workflow_dispatch:
 
 permissions:
   contents: read
